@@ -166,12 +166,18 @@
   "image_to_text": {
     "description": "图片回复",
     "type": "object",
-    "hint": "接管【配置文件>图片转述模型】功能，开启后先用对话模型把图片转成文字，群聊中会根据唤醒词判断是否回复，私聊不走判断流程",
+    "hint": "接管【配置文件>图片转述模型】功能，开启后先用对话模型把图片转成文字，群聊或私聊中会根据唤醒词判断是否回复",
     "obvious_hint": true,
     "items": {
       "enabled": {
         "description": "启用图转文",
         "type": "bool",
+        "default": true
+      },
+      "private_enabled": {
+        "description": "接管私聊图转文",
+        "type": "bool",
+        "hint": "打开后私聊图片由本插件转成文字；关闭则交回 AstrBot 原生图片转述/多模态处理",
         "default": true
       },
       "provider_id": {
@@ -184,7 +190,38 @@
       "prompt": {
         "description": "图转文提示词",
         "type": "text",
-        "default": "请完成两个任务：\n任务1：用中文客观描述这张图片的内容（人物、场景、文字、元素等）\n任务2：判断该图片是否与“DeepSeek小鲸鱼”这一形象或话题有关联，或是否具备讨论度，满足任意条件即为相关\n输出格式严格如下：\n[图片描述]\n[判定：<RESULT>]\n（说明：<RESULT> 只能是 <MATCHED> 或 <MISS>，不要输出其他内容）"
+        "default": "请完成两个任务：\n任务1：客观描述图片，可包括人物、美丑、场景、文字、元素等\n任务2：判断该图片是否与“DeepSeek小鲸鱼”这一形象有关联，或图片中的话题是否具备讨论度，满足任意条件即为相关\n输出格式严格如下：\n[图片描述]\n[判定：<RESULT>]\n（说明：<RESULT> 只能是 <MATCHED> 或 <MISS>，不要输出其他内容）"
+      },
+      "private_prompt": {
+        "description": "私聊图转文提示词",
+        "type": "text",
+        "hint": "仅用于私聊图片，和群聊提示词分开配置；留空则使用内置提示词",
+        "default": "用中文描述这张图片的内容（人物、场景、文字、元素等）",
+        "condition": {
+          "private_enabled": true
+        }
+      },
+      "montage_max_size": {
+        "description": "GIF 拼图最大分辨率",
+        "type": "int",
+        "hint": "拼图最长边上限（像素），不会放大原图，示例参考changelog.md的1.3.0版本",
+        "default": 1300,
+        "slider": {
+          "min": 400,
+          "max": 4000,
+          "step": 10
+        }
+      },
+      "montage_grid": {
+        "description": "GIF 宫格数量",
+        "type": "int",
+        "hint": "每行/每列的格子上限，3 表示最多 3x3 共 9 格；实际格数不超过采样的帧数",
+        "default": 6,
+        "slider": {
+          "min": 2,
+          "max": 10,
+          "step": 1
+        }
       },
       "wake_words": {
         "description": "图转文主动唤醒词",

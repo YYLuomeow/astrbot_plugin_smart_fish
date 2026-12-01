@@ -51,7 +51,7 @@ MAX_DECISION_RECORDS = 100
 IMAGE_TEXT_CACHE_FILE = "image_text_cache.json"
 # Bump this when the conversion prompt or image preprocessing changes, so stale
 # results (for example first-frame-only captions of animated images) are ignored.
-IMAGE_TEXT_CACHE_VERSION = "v9"
+IMAGE_TEXT_CACHE_VERSION = "v10"
 # Cache key prefix mapping a platform image URL to its converted description, so
 # chat history can show what an image was about instead of a bare placeholder.
 IMAGE_TEXT_URL_PREFIX = "url:"
@@ -76,11 +76,13 @@ DEFAULT_IMAGE_TO_TEXT_PROMPT = (
 
 # Longest-edge cap used when preparing images for the caption model.
 IMAGE_MODEL_MAX_SIZE = 1600
-# An animated image becomes one frame montage built from a frame sample: at most
-# half of the frames are kept so cells stay readable, capped at 10x10 so each
-# cell keeps at least 160px on its longer side (1600 / 10).
+# Defaults mirror _conf_schema.json so a missing config key behaves the same.
+DEFAULT_MONTAGE_MAX_SIZE = 1300
+DEFAULT_MONTAGE_GRID = 6
+# An animated image becomes a frame montage built from a frame sample: at most
+# half of the frames are kept so cells stay readable. The grid size comes from
+# the plugin config (N means at most N x N cells).
 ANIMATION_MONTAGE_MAX_GRID = 10
-ANIMATION_MONTAGE_MAX_FRAMES = ANIMATION_MONTAGE_MAX_GRID * ANIMATION_MONTAGE_MAX_GRID
 ANIMATION_NOTICE = (
     "\n<system_notice>\n"
     "The input image is an animation converted into a grid of frames in reading "
@@ -172,7 +174,11 @@ def _gif_frame_delays(raw: bytes) -> list[int] | None:
     return delays or None
 
 
-def _build_animation_montage(path: str, max_size: int) -> tuple[str, bool] | None:
+def _build_animation_montage(
+    path: str,
+    max_size: int,
+    max_grid: int = ANIMATION_MONTAGE_MAX_GRID,
+) -> tuple[str, bool] | None:
     """Tile sampled animation frames into one preview image.
 
     Adjacent GIF frames are usually near duplicates, so at most half of them are
@@ -184,6 +190,7 @@ def _build_animation_montage(path: str, max_size: int) -> tuple[str, bool] | Non
     Args:
         path: Local path of the source image.
         max_size: Longest-edge cap of the montage, without upscaling.
+        max_grid: Grid capacity per side; ``3`` means at most ``3 x 3`` cells.
 
     Returns:
         ``(montage_path, True)`` for animations, or ``None`` for still images.
@@ -195,7 +202,7 @@ def _build_animation_montage(path: str, max_size: int) -> tuple[str, bool] | Non
         image.seek(0)
         width, height = image.size
         # Keep at least two frames so very short animations still show motion.
-        count = min(total, max(2, (total + 1) // 2), ANIMATION_MONTAGE_MAX_FRAMES)
+        count = min(total, max(2, (total + 1) // 2), max_grid * max_grid)
         cols = math.isqrt(count - 1) + 1
         rows = (count + cols - 1) // cols
         if count == total:
@@ -708,10 +715,15 @@ class SmartReplyPlugin(Star):
         judge_config = self.config.get("judge") or {}
         ocr_config = self.config.get("image_to_text") or {}
         ocr_enabled = bool(ocr_config.get("enabled", True))
+        if event.is_private_chat():
+            # When private takeover is off, raw images go back to the core
+            # pipeline for its own captioning or multimodal handling.
+            ocr_enabled = ocr_enabled and bool(ocr_config.get("private_enabled", True))
 
-        # Images never go to the judge. Every image is converted to text first,
-        # including addressed messages and private chats, so the session model
-        # receives one consistent description instead of raw images.
+        # Images never go to the judge. They are converted to text first
+        # (including addressed messages and private chats, unless private
+        # takeover is off), so the session model normally receives one
+        # consistent description instead of raw images.
         captions: list[str] = []
         if reply_images and ocr_enabled:
             captions = await self._image_to_text(event, reply_images)
@@ -1216,7 +1228,28 @@ class SmartReplyPlugin(Star):
             logger.warning("[smart_fish] no chat provider available for image to text")
             return []
 
-        prompt = str(config.get("prompt") or DEFAULT_IMAGE_TO_TEXT_PROMPT)
+        if event.is_private_chat():
+            # Private chats can use a dedicated prompt so one-on-one captions
+            # stay focused instead of matching the group wake-word format.
+            prompt = str(config.get("private_prompt") or "").strip()
+        else:
+            prompt = str(config.get("prompt") or "").strip()
+        prompt = prompt or DEFAULT_IMAGE_TO_TEXT_PROMPT
+
+        # Montage settings: N cells per side means at most N x N sampled frames.
+        try:
+            montage_size = int(
+                config.get("montage_max_size") or DEFAULT_MONTAGE_MAX_SIZE
+            )
+        except (TypeError, ValueError):
+            montage_size = DEFAULT_MONTAGE_MAX_SIZE
+        montage_size = max(400, min(montage_size, 4000))
+        try:
+            montage_grid = int(config.get("montage_grid") or DEFAULT_MONTAGE_GRID)
+        except (TypeError, ValueError):
+            montage_grid = DEFAULT_MONTAGE_GRID
+        montage_grid = max(2, min(montage_grid, ANIMATION_MONTAGE_MAX_GRID))
+
         started = time.perf_counter()
         total = len(image_urls)
         cache = self._image_text_cache
@@ -1258,7 +1291,7 @@ class SmartReplyPlugin(Star):
             montage = None
             try:
                 montage = await asyncio.to_thread(
-                    _build_animation_montage, path, IMAGE_MODEL_MAX_SIZE
+                    _build_animation_montage, path, montage_size, montage_grid
                 )
             except Exception as exc:  # noqa: BLE001 - fall back to the core path
                 logger.warning(
