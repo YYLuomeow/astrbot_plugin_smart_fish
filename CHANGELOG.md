@@ -16,16 +16,16 @@
 
 ### 示例
 
-下图由 `test.gif`（410×410，100 帧，位于 `data/plugins`）按插件实际逻辑生成（拼图最大分辨率默认 1300）；动图最多采样一半帧，所以宫格值 10 在此素材下实际为 8×7。
+按插件实际逻辑生成（拼图最大分辨率默认 1200）；动图最多采样一半帧，所以宫格值 10 在此素材下实际为 8×7。
 
 | 宫格数量 | 采样帧    | 实际网格 | 输出尺寸      |
 | ---- | ------ | ---- | --------- |
-| 3    | 9/100  | 3×3  | 1230×1230 |
-| 10   | 50/100 | 8×7  | 1296×1134 |
+| 3    | 9/100  | 3×3  | 1200×1200 |
+| 10   | 50/100 | 8×7  | 1200×1050 |
 
-![宫格数量 3](changelogs/montage_grid3.jpg)
+![宫格数量 3](https://raw.githubusercontent.com/YYLuomeow/astrbot_plugin_smart_fish/refs/heads/master/changelogs/montage_grid3.jpg)
 
-![宫格数量 10](changelogs/montage_grid10.jpg)
+![宫格数量 10](https://raw.githubusercontent.com/YYLuomeow/astrbot_plugin_smart_fish/refs/heads/master/changelogs/montage_grid10.jpg)
 
 ## [1.2.9] - 2026-11-21
 

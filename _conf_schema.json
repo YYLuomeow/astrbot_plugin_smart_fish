@@ -204,8 +204,8 @@
       "montage_max_size": {
         "description": "GIF 拼图最大分辨率",
         "type": "int",
-        "hint": "拼图最长边上限（像素），不会放大原图，示例参考changelog.md的1.3.0版本",
-        "default": 1300,
+        "hint": "gif直接发给模型只能识别第一帧，采用系统相同的拼图方式发给模型识别gif，拼图最长边上限（像素），不会放大原图，示例参考changelog.md的1.3.0版本",
+        "default": 1200,
         "slider": {
           "min": 400,
           "max": 4000,
@@ -215,8 +215,8 @@
       "montage_grid": {
         "description": "GIF 宫格数量",
         "type": "int",
-        "hint": "每行/每列的格子上限，3 表示最多 3x3 共 9 格；实际格数不超过采样的帧数",
-        "default": 6,
+        "hint": "每行/每列的格子上限，3 表示最多 3x3 共 9 格；实际格数不超过采样的帧数，越高不一定越好，建议 3-5 之间",
+        "default": 4,
         "slider": {
           "min": 2,
           "max": 10,

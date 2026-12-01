@@ -75,10 +75,10 @@ DEFAULT_IMAGE_TO_TEXT_PROMPT = (
 )
 
 # Longest-edge cap used when preparing images for the caption model.
-IMAGE_MODEL_MAX_SIZE = 1600
+IMAGE_MODEL_MAX_SIZE = 1200
 # Defaults mirror _conf_schema.json so a missing config key behaves the same.
-DEFAULT_MONTAGE_MAX_SIZE = 1300
-DEFAULT_MONTAGE_GRID = 6
+DEFAULT_MONTAGE_MAX_SIZE = 1200
+DEFAULT_MONTAGE_GRID = 4
 # An animated image becomes a frame montage built from a frame sample: at most
 # half of the frames are kept so cells stay readable. The grid size comes from
 # the plugin config (N means at most N x N cells).
