@@ -2,6 +2,16 @@
 
 本文件记录 `astrbot_plugin_smart_fish`（聪明的鱼）的版本变更。
 
+## [1.3.1] - 2026-12-08
+
+### 修复
+
+- 适配 AstrBot 4.30 的主动消息接口：优先调用 `astrbot.core.astr_agent_wakeup.wake_main_agent`，仅在旧版本回退到已移除的 `astrbot.core.cron.events`，修复主动聊天发送时报 `No module named 'astrbot.core.cron.events'` 的问题。
+
+### 变更
+
+- 修正「GIF 拼图最大分辨率」配置提示中的标点。
+
 ## [1.3.0] - 2026-12-01
 
 ### 新增

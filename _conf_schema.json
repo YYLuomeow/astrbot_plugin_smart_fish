@@ -204,7 +204,7 @@
       "montage_max_size": {
         "description": "GIF 拼图最大分辨率",
         "type": "int",
-        "hint": "gif直接发给模型只能识别第一帧，采用系统相同的拼图方式发给模型识别gif，拼图最长边上限（像素），不会放大原图，示例参考changelog.md的1.3.0版本",
+        "hint": "gif直接发给模型只能识别第一帧，采用系统相同的拼图方式发给模型识别gif；拼图最长边上限（像素），不会放大原图，示例参考changelog.md的1.3.0版本",
         "default": 1200,
         "slider": {
           "min": 400,
