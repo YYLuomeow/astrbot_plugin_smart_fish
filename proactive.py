@@ -259,10 +259,11 @@ class ProactiveChatter:
     async def _wake(self, umo: str, prompt: str) -> None:
         """Submit the prompt so the main agent answers it as a normal reply.
 
-        Newer AstrBot releases expose ``wake_main_agent``. Older ones only keep
-        the equivalent synthetic event in ``astrbot.core.cron.events``, which is
-        queued here with the configured wake prefix so the pipeline does not
-        discard it.
+        AstrBot 4.30 exposes ``wake_main_agent``; the module was renamed from
+        ``astrbot.core.agent_wakeup`` to ``astrbot.core.astr_agent_wakeup`` in
+        later releases. Versions before 4.30 only keep the equivalent synthetic
+        event in ``astrbot.core.cron.events``, which is queued here with the
+        configured wake prefix so the pipeline does not discard it.
 
         Args:
             umo: Target session.
@@ -271,21 +272,24 @@ class ProactiveChatter:
         try:
             from astrbot.core.astr_agent_wakeup import wake_main_agent
         except ImportError:
-            from astrbot.core.cron.events import CronMessageEvent
+            try:
+                from astrbot.core.agent_wakeup import wake_main_agent
+            except ImportError:
+                from astrbot.core.cron.events import CronMessageEvent
 
-            session = MessageSession.from_str(umo)
-            prefixes = (self.plugin.context.get_config(umo) or {}).get(
-                "wake_prefix"
-            ) or []
-            prefix = str(prefixes[0]) if prefixes else ""
-            event = CronMessageEvent(
-                context=self.plugin.context,
-                session=session,
-                message=f"{prefix}{prompt}",
-                extras={"smart_fish_proactive": True},
-            )
-            self.plugin.context.get_event_queue().put_nowait(event)
-            return
+                session = MessageSession.from_str(umo)
+                prefixes = (self.plugin.context.get_config(umo) or {}).get(
+                    "wake_prefix"
+                ) or []
+                prefix = str(prefixes[0]) if prefixes else ""
+                event = CronMessageEvent(
+                    context=self.plugin.context,
+                    session=session,
+                    message=f"{prefix}{prompt}",
+                    extras={"smart_fish_proactive": True},
+                )
+                self.plugin.context.get_event_queue().put_nowait(event)
+                return
         await wake_main_agent(
             self.plugin.context,
             umo=umo,

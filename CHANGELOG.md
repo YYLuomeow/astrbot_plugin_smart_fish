@@ -2,6 +2,12 @@
 
 本文件记录 `astrbot_plugin_smart_fish`（聪明的鱼）的版本变更。
 
+## [1.3.2] - 2026-12-09
+
+### 修复
+
+- 兼容 AstrBot 4.30.0–4.30.3 的 `astrbot.core.agent_wakeup` 模块（后续版本改名为 `astrbot.core.astr_agent_wakeup`），修复主动消息发送仍报 `No module named 'astrbot.core.cron.events'` 的问题。
+
 ## [1.3.1] - 2026-12-08
 
 ### 修复
