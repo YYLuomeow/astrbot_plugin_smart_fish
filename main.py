@@ -36,7 +36,6 @@ from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.web import json_response
 from astrbot.api.web import request as web_request
 from astrbot.core.agent.message import TextPart
-from astrbot.core.utils.active_event_registry import active_event_registry
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 from astrbot.core.utils.media_utils import (
     ImageInputTooLargeError,
@@ -546,8 +545,8 @@ class SmartReplyPlugin(Star):
         prior = await self._group_history(event, CONTEXT_MESSAGE_LIMIT) or list(
             state["recent"]
         )
-        # A poke supersedes any generation that is still running.
-        active_event_registry.request_agent_stop_all(umo, exclude=event)
+        # Pokes run independently: aborting an in-flight reply could silently
+        # drop a message that never got an answer.
         state["active_sender"] = sender
 
         poke_config = self.config.get("poke") or {}
@@ -570,7 +569,6 @@ class SmartReplyPlugin(Star):
         event.set_extra("_smart_fish_sender", sender)
         event.set_extra("enable_streaming", False)
 
-        conversation = await self._get_conversation(event)
         # Poke notices carry no text, so the model must not guess group or user
         # IDs to poke back; the plugin handles the poke itself.
         group_id = event.get_group_id()
@@ -579,7 +577,9 @@ class SmartReplyPlugin(Star):
             f"[{event.get_sender_name()}({sender}) {scene}戳了戳你] "
             "不用调用任何工具戳回去，请结合最近的聊天记录用一句话回应。"
         )
-        yield event.request_llm(prompt=prompt, conversation=conversation)
+        async with state.setdefault("generation_lock", asyncio.Lock()):
+            conversation = await self._get_conversation(event)
+            yield event.request_llm(prompt=prompt, conversation=conversation)
 
     async def _handle_message(self, event: AstrMessageEvent, messages: list):
         """Judge, debounce and forward a user message to the LLM pipeline.
@@ -670,11 +670,10 @@ class SmartReplyPlugin(Star):
             directed_reasons.append("master")
         directed = bool(directed_reasons)
 
-        # A message addressed to the bot supersedes the reply being generated.
-        # Other messages must wait for judgement: a message that ends up being
-        # ignored must never abort a reply that already passed judgement.
+        # Directed messages are answered independently. Stopping other
+        # generations would also mark messages still waiting for judgement as
+        # aborted, so two messages that arrive close together answer nothing.
         if directed:
-            active_event_registry.request_agent_stop_all(umo, exclude=event)
             state["active_sender"] = ""
 
         pending = state["pending"].setdefault(
@@ -869,26 +868,30 @@ class SmartReplyPlugin(Star):
         event.set_extra("_smart_fish_sender", sender)
         event.set_extra("enable_streaming", False)
 
-        # The message passed judgement and will reply, so it now supersedes any
-        # generation that is still running for this chat.
-        active_event_registry.request_agent_stop_all(umo, exclude=event)
-
-        conversation = await self._get_conversation(event)
         # The converted text already describes the images, so the session model
         # must not read them again (extra tokens and unsupported provider warnings).
-        yield event.request_llm(
-            prompt=prompt,
-            image_urls=None if ocr_text else (reply_images or None),
-            conversation=conversation,
-        )
-
-        # Keep the buffered messages when this reply was superseded during
-        # generation so the next answer merges them.
-        if pending["seq"] == sequence:
+        #
+        # Turns of one session run one at a time: history is committed only when
+        # a turn finishes, so a concurrent turn would build its context without
+        # the running exchange and overwrite it on completion.
+        async with state.setdefault("generation_lock", asyncio.Lock()):
+            if pending["seq"] != sequence:
+                # A newer message arrived while this turn waited in the queue. Its
+                # prompt already merged this text, so it answers instead.
+                return
+            # Consume the buffered messages when the turn starts: a message sent
+            # while this reply generates must not merge them a second time.
             pending["texts"].clear()
             pending["images"].clear()
-            if state["active_sender"] == sender:
-                state["active_sender"] = ""
+            conversation = await self._get_conversation(event)
+            yield event.request_llm(
+                prompt=prompt,
+                image_urls=None if ocr_text else (reply_images or None),
+                conversation=conversation,
+            )
+
+        if state["active_sender"] == sender:
+            state["active_sender"] = ""
 
     async def _group_history(self, event: AstrMessageEvent, limit: int) -> list[str]:
         """Read recent group chat lines from the platform history API.
