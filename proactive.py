@@ -214,6 +214,8 @@ class ProactiveChatter:
         for umo in [umo for umo in self._sessions if umo not in active]:
             del self._sessions[umo]
         for umo, section in configured:
+            if self.plugin.is_group_blocked(MessageSession.from_str(umo).session_id):
+                continue
             state = self._session_state(umo, section)
             elapsed = max(now - state["last_tick"], 0.0)
             state["last_tick"] = now

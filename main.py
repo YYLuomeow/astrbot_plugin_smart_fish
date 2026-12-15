@@ -3,7 +3,7 @@
 The plugin takes over group replies on the AstrBot LLM pipeline:
 
 - only replies when a message is addressed to the bot (rule shortcut or judge model);
-- debounces rapid messages and cancels stale generations;
+- debounces rapid messages and queues replies per session;
 - injects owner identity and recent group context as temporary content parts;
 - answers pokes by poking back and replying with context.
 
@@ -276,6 +276,45 @@ def _build_animation_montage(
     return str(output_path), True
 
 
+def _parse_blocklist(
+    entries: list[Any],
+) -> tuple[set[str], set[str], set[tuple[str, str]]]:
+    """Split blocklist entries into group, user and group-scoped user rules.
+
+    Args:
+        entries: Raw config lines. ``group:123456`` or ``123456`` blocks a
+            group, ``qq:789`` blocks a user everywhere and ``123456:789``
+            blocks one user in one group.
+
+    Returns:
+        Group ids, user ids and (group id, user id) pairs to suppress.
+    """
+    groups: set[str] = set()
+    users: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    for entry in entries or []:
+        text = str(entry).strip()
+        if not text:
+            continue
+        lowered = text.lower()
+        if lowered.startswith("group:"):
+            group_id = text[6:].strip()
+            if group_id:
+                groups.add(group_id)
+        elif lowered.startswith("qq:"):
+            user_id = text[3:].strip()
+            if user_id:
+                users.add(user_id)
+        elif ":" in text:
+            group_id, _, user_id = text.partition(":")
+            group_id, user_id = group_id.strip(), user_id.strip()
+            if group_id and user_id:
+                pairs.add((group_id, user_id))
+        else:
+            groups.add(text)
+    return groups, users, pairs
+
+
 class SmartReplyPlugin(Star):
     """Gate replies, debounce generations and teach the bot who its owner is."""
 
@@ -521,6 +560,40 @@ class SmartReplyPlugin(Star):
         async for request in self._handle_message(event, messages):
             yield request
 
+    def _is_blocked(self, event: AstrMessageEvent) -> bool:
+        """Return whether the blocklist suppresses this event's reply.
+
+        Args:
+            event: Incoming message or poke notice.
+
+        Returns:
+            True when a group, user or group-scoped user rule matches.
+        """
+        groups, users, pairs = _parse_blocklist(self.config.get("blocklist") or [])
+        if not groups and not users and not pairs:
+            return False
+        group_id = str(event.get_group_id() or "")
+        sender_id = str(event.get_sender_id())
+        if sender_id in users:
+            return True
+        if not group_id:
+            return False
+        return group_id in groups or (group_id, sender_id) in pairs
+
+    def is_group_blocked(self, session_id: str) -> bool:
+        """Return whether proactive messages to this session are suppressed.
+
+        Args:
+            session_id: Group id of the session, or the user id when private.
+
+        Returns:
+            True when the whole session is covered by the blocklist.
+        """
+        groups, _, pairs = _parse_blocklist(self.config.get("blocklist") or [])
+        return session_id in groups or any(
+            group_id == session_id for group_id, _ in pairs
+        )
+
     async def _handle_poke(self, event: AstrMessageEvent, messages: list):
         """Poke the sender back and reply with the recent group context.
 
@@ -535,6 +608,13 @@ class SmartReplyPlugin(Star):
         sender = str(event.get_sender_id())
         poke = next((comp for comp in messages if isinstance(comp, Poke)), None)
         if poke is None or str(poke.target_id()) != self_id or sender == self_id:
+            return
+        if self._is_blocked(event):
+            event.stop_event()
+            logger.info(
+                f"[smart_fish] blocked poke sender={sender} "
+                f"group={event.get_group_id() or 'private'}"
+            )
             return
 
         umo = event.unified_msg_origin
@@ -594,6 +674,13 @@ class SmartReplyPlugin(Star):
         umo = event.unified_msg_origin
         sender = str(event.get_sender_id())
         text = event.message_str.strip()
+        if self._is_blocked(event):
+            event.stop_event()
+            logger.info(
+                f"[smart_fish] blocked message sender={sender} "
+                f"group={event.get_group_id() or 'private'}"
+            )
+            return
 
         image_urls: list[str] = []
         parts: list[str] = []
