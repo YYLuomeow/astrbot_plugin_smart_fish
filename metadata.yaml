@@ -4,6 +4,7 @@ desc: 基于唤醒词、主人与判断模型的按需回复，支持回复防�
 short_desc: 让小鲸鱼只在被叫到时说话，还能查余额
 version: 1.3.3
 author: 罗喵
+repo: https://github.com/YYLuomeow/astrbot_plugin_smart_fish
 support_platforms:
   - aiocqhttp
 astrbot_version: ">=4.30,<5"
