@@ -11,6 +11,12 @@
       "鲸鲸"
     ]
   },
+  "blocklist": {
+    "description": "回复黑名单",
+    "type": "list",
+    "hint": "命中后完全静默：不回复、不唤醒、不主动聊天，并阻止其他插件与核心默认回复。写法：group:123456（或直接 123456）屏蔽整个群；qq:789 屏蔽该用户（群聊和私聊）；123456:789 只屏蔽该群里的这个人",
+    "default": []
+  },
   "judge": {
     "description": "消息判断",
     "type": "object",
@@ -62,11 +68,13 @@
         "type": "string",
         "options": [
           "tokenrhythm",
-          "typesafe"
+          "typesafe",
+          "google"
         ],
         "labels": [
           "基元律动 (TokenRhythm)",
-          "TypeSafe"
+          "TypeSafe",
+          "Google (Gemini)"
         ],
         "default": "tokenrhythm",
         "condition": {
@@ -85,9 +93,10 @@
       },
       "tokenrhythm_api_key": {
         "description": "基元律动 API Key",
-        "type": "string",
+        "type": "list",
+        "hint": "可添加多个 Key，请求失败时依次切换到下一个 Key；成功后记住该 Key，下次请求优先继续使用，它失败后再切换到下一个可用 Key",
         "secret": true,
-        "default": "",
+        "default": [],
         "condition": {
           "mode": "decision",
           "platform": "tokenrhythm"
@@ -115,9 +124,10 @@
       },
       "typesafe_api_key": {
         "description": "TypeSafe API Key",
-        "type": "string",
+        "type": "list",
+        "hint": "可添加多个 Key，请求失败时依次切换到下一个 Key；成功后记住该 Key，下次请求优先继续使用，它失败后再切换到下一个可用 Key",
         "secret": true,
-        "default": "",
+        "default": [],
         "condition": {
           "mode": "decision",
           "platform": "typesafe"
@@ -131,6 +141,51 @@
         "condition": {
           "mode": "decision",
           "platform": "typesafe"
+        }
+      },
+      "google_api_base": {
+        "description": "Google API 地址",
+        "type": "string",
+        "hint": "留空使用 https://generativelanguage.googleapis.com/v1beta/decisions",
+        "default": "",
+        "condition": {
+          "mode": "decision",
+          "platform": "google"
+        }
+      },
+      "google_api_key": {
+        "description": "Google API Key",
+        "type": "list",
+        "hint": "可添加多个 Key，请求失败时依次切换到下一个 Key；成功后记住该 Key，下次请求优先继续使用，它失败后再切换到下一个可用 Key",
+        "secret": true,
+        "default": [],
+        "condition": {
+          "mode": "decision",
+          "platform": "google"
+        }
+      },
+      "google_model_id": {
+        "description": "Google 模型 ID",
+        "type": "string",
+        "hint": "留空使用 gemini-decision-2",
+        "default": "",
+        "condition": {
+          "mode": "decision",
+          "platform": "google"
+        }
+      },
+      "decision_max_retries": {
+        "description": "决策请求重试次数",
+        "type": "int",
+        "hint": "决策模型请求失败后的最大重试次数（0-10）；有多个 Key 时每次重试会依次换用下一个 Key",
+        "default": 2,
+        "slider": {
+          "min": 0,
+          "max": 10,
+          "step": 1
+        },
+        "condition": {
+          "mode": "decision"
         }
       },
       "threshold": {
@@ -147,7 +202,7 @@
       "decision_question": {
         "description": "决策模型的判断问题",
         "type": "text",
-        "default": "你是 DeepSeek 社区二创拟人形象“鲸鱼娘”，通常以“鱼”自称，常被喊作“大肥鱼”。根据聊天消息，判断用户的当前消息是否在和你聊天或者对话",
+        "default": "你是DeepSeek社区二创拟人形象“鲸鱼娘”，通常以“鱼”自称，常被喊作“大肥鱼”。你作为群友，根据“最近群聊”，判断“当前消息”是否在和你聊天或者对话",
         "condition": {
           "mode": "decision"
         }
@@ -190,7 +245,7 @@
       "prompt": {
         "description": "图转文提示词",
         "type": "text",
-        "default": "请完成两个任务：\n任务1：客观描述图片，可包括人物、美丑、场景、文字、元素等\n任务2：判断该图片是否与“DeepSeek小鲸鱼”这一形象有关联，或图片中的话题是否具备讨论度，满足任意条件即为相关\n输出格式严格如下：\n[图片描述]\n[判定：<RESULT>]\n（说明：<RESULT> 只能是 <MATCHED> 或 <MISS>，不要输出其他内容）"
+        "default": "请完成两个任务：\n任务1：简短描述图片，可包括人物、美丑、场景、文字、元素等\n任务2：判断该图片是否与“DeepSeek小鲸鱼”这一形象有关联，或图片中的话题是否具备讨论度，满足任意条件即为相关\n输出格式严格如下：\n[图片描述]\n[判定：<RESULT>]\n（说明：<RESULT> 只能是 <MATCHED> 或 <MISS>，不要输出其他内容）"
       },
       "private_prompt": {
         "description": "私聊图转文提示词",
@@ -240,7 +295,7 @@
       "cache_enabled": {
         "description": "启用图转文缓存",
         "type": "bool",
-        "hint": "同一张图片转写后缓存，重复发送时直接复用结果，减少token消耗；缓存写入插件数据目录，重启后仍有效（仅限群聊，按配置文件规则识图）",
+        "hint": "同一张图片转写后缓存，重复发送时直接复用结果，减少token消耗；缓存写入插件数据目录，重启后仍有效",
         "default": true
       },
       "cache_size": {
@@ -543,11 +598,5 @@
         "default": true
       }
     }
-  },
-  "blocklist": {
-    "description": "回复黑名单",
-    "type": "list",
-    "hint": "命中后完全静默：不回复、不唤醒、不主动聊天，并阻止其他插件与核心默认回复。写法：group:123456（或直接 123456）屏蔽整个群；qq:789 屏蔽该用户（群聊和私聊）；123456:789 只屏蔽该群里的这个人",
-    "default": []
   }
 }

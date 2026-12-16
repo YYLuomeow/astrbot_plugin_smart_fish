@@ -3,7 +3,7 @@
 The plugin takes over group replies on the AstrBot LLM pipeline:
 
 - only replies when a message is addressed to the bot (rule shortcut or judge model);
-- debounces rapid messages and queues replies per session;
+- debounces rapid messages and cancels stale generations;
 - injects owner identity and recent group context as temporary content parts;
 - answers pokes by poking back and replying with context.
 
@@ -84,13 +84,9 @@ DEFAULT_MONTAGE_GRID = 4
 ANIMATION_MONTAGE_MAX_GRID = 10
 ANIMATION_NOTICE = (
     "\n<system_notice>\n"
-    "The input image is an animation converted into a grid of frames in reading "
-    "order (left to right, top to bottom). Treat it as one short sequence: inside "
-    "the description, go through each frame in order (characters, actions, "
-    "dialogue, subtitles, on-screen text) and then state how the action develops "
-    "from the first frame to the last. Transcribe any subtitles or on-screen text "
-    "verbatim. The grid may end with blank cells; ignore them. Do not mention the "
-    "conversion, the grid, or the frame layout.\n"
+    "这是一张按阅读顺序（从左到右、从上到下）排列的 GIF 动画帧拼图。"
+    "请把它当作一段连续动画，按顺序理解画面变化、角色动作和剧情发展；"
+    "末尾空白格忽略，不要提到拼图、网格或抽帧。\n"
     "</system_notice>"
 )
 
@@ -104,6 +100,11 @@ DECISION_PLATFORMS: dict[str, dict[str, str]] = {
         "base": "https://api.typesafe.ai/v1",
         "model": "jev-latest",
         "path": "/systemone",
+    },
+    "google": {
+        "base": "https://generativelanguage.googleapis.com/v1beta/decisions",
+        "model": "gemini-decision-2",
+        "path": "/decisions",
     },
 }
 
@@ -321,11 +322,29 @@ class SmartReplyPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None) -> None:
         super().__init__(context, config)
         self.config: dict = config or {}
+        # Migrate keys saved as comma-separated strings before the schema moved
+        # to list fields, so the WebUI list editor receives a proper array.
+        judge_config = self.config.get("judge")
+        if isinstance(judge_config, dict):
+            migrated = False
+            for platform in DECISION_PLATFORMS:
+                key_field = f"{platform}_api_key"
+                raw_keys = judge_config.get(key_field)
+                if isinstance(raw_keys, str):
+                    judge_config[key_field] = [
+                        key.strip() for key in raw_keys.split(",") if key.strip()
+                    ]
+                    migrated = True
+            if migrated and hasattr(self.config, "save_config"):
+                self.config.save_config()
         self._states: dict[str, dict[str, Any]] = {}
         self._decision_records: deque[dict[str, Any]] = deque(
             maxlen=MAX_DECISION_RECORDS
         )
         self._decision_seq = 0
+        # Last key index that completed a request per decision platform; the
+        # next request starts there and rotates on failure.
+        self._decision_key_index: dict[str, int] = {}
         self._image_text_cache: dict[str, str] = {}
         # Pending image path -> platform URL, used to remember which history
         # message a converted description belongs to.
@@ -344,6 +363,12 @@ class SmartReplyPlugin(Star):
             self.clear_decision_records,
             ["POST"],
             "Clear reply judgement records",
+        )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/decision/test",
+            self.test_decision,
+            ["POST"],
+            "Test the configured JEV decision model",
         )
         self._proactive = ProactiveChatter(self, StarTools.get_data_dir(PLUGIN_NAME))
 
@@ -421,6 +446,49 @@ class SmartReplyPlugin(Star):
         """
         self._decision_records.clear()
         return json_response({"cleared": True})
+
+    async def test_decision(self):
+        """Run a one-off JEV decision request with the saved configuration.
+
+        Returns:
+            A JSON response describing whether the configured JEV platform is
+            usable, including probability, attempt count, duration and error.
+        """
+        try:
+            body = await web_request.json(default={})
+        except Exception:  # noqa: BLE001 - malformed bodies fall back to defaults
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        message = str(body.get("message") or "").strip() or "测试：今晚一起打游戏吗？"
+        call = await self._request_decision(
+            self.config.get("judge") or {}, "(none)", message
+        )
+        probability = call["probability"]
+        threshold = call["threshold"]
+        result = probability is not None and probability >= threshold
+        logger.info(
+            f"[smart_fish] decision test({call['platform']}) "
+            f"{'OK' if probability is not None else 'FAIL'} "
+            f"p={probability if probability is not None else 'unknown'} "
+            f"{call['duration_ms']}ms"
+            + (f" error={call['error']}" if call["error"] else "")
+        )
+        return json_response(
+            {
+                "ok": probability is not None,
+                "result": result,
+                "platform": call["platform"],
+                "endpoint": call["endpoint"],
+                "model": call["model"],
+                "threshold": threshold,
+                "probability": probability,
+                "attempts": call["attempts"],
+                "duration_ms": call["duration_ms"],
+                "error": call["error"],
+                "response": call["response"][:1000],
+            }
+        )
 
     def _load_image_text_cache(self) -> None:
         """Load the persisted image-to-text cache and apply cache settings.
@@ -1157,6 +1225,140 @@ class SmartReplyPlugin(Star):
         event.set_extra("_smart_fish_record_id", record_id)
         return result
 
+    async def _request_decision(
+        self,
+        judge_config: dict,
+        context_text: str,
+        message: str,
+    ) -> dict[str, Any]:
+        """Send a JEV decision request using the configured platform and keys.
+
+        Args:
+            judge_config: The ``judge`` section of the plugin config.
+            context_text: Recent group messages used as context.
+            message: The user message to classify.
+
+        Returns:
+            Details of the request attempt: platform, endpoint, model,
+            threshold, request payload, response text, probability, error,
+            attempt count and duration in milliseconds.
+        """
+        started = time.perf_counter()
+        platform = str(judge_config.get("platform") or "tokenrhythm").strip().lower()
+        if platform not in DECISION_PLATFORMS:
+            platform = "tokenrhythm"
+        preset = DECISION_PLATFORMS[platform]
+        raw_keys = judge_config.get(f"{platform}_api_key") or []
+        if isinstance(raw_keys, str):
+            # Legacy configs stored comma-separated keys in a string field.
+            api_keys = [key.strip() for key in raw_keys.split(",") if key.strip()]
+        elif isinstance(raw_keys, list):
+            api_keys = [str(key).strip() for key in raw_keys if str(key).strip()]
+        else:
+            api_keys = []
+        endpoint = str(judge_config.get(f"{platform}_api_base") or "").strip()
+        endpoint = (endpoint or preset["base"]).rstrip("/")
+        if not endpoint.endswith(preset["path"]):
+            endpoint += preset["path"]
+        model_id = (
+            str(judge_config.get(f"{platform}_model_id") or "").strip()
+            or preset["model"]
+        )
+        question = str(
+            judge_config.get("decision_question") or DEFAULT_DECISION_QUESTION
+        )
+        try:
+            threshold = float(judge_config.get("threshold", 0.5))
+        except (TypeError, ValueError):
+            threshold = 0.5
+        try:
+            max_retries = int(judge_config.get("decision_max_retries", 2))
+        except (TypeError, ValueError):
+            max_retries = 2
+        max_retries = max(0, min(max_retries, 10))
+        attempts = max_retries + 1
+
+        state_text = f"最近群聊：\n{context_text}\n\n当前消息：\n{message}"
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "input" if platform == "google" else "state": state_text,
+            "questions": {"directed": {"type": "noul", "instructions": question}},
+        }
+
+        request_info: dict[str, Any] = dict(payload)
+        request_info["threshold"] = threshold
+
+        response_text = ""
+        probability: float | None = None
+        error = ""
+        attempts_used = 0
+        if not api_keys:
+            error = "未配置 API Key"
+            logger.warning("[smart_fish] decision judge enabled but api_key is empty")
+        else:
+            start_index = self._decision_key_index.get(platform, 0) % len(api_keys)
+            timeout = aiohttp.ClientTimeout(total=20)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                for attempt in range(attempts):
+                    attempts_used = attempt + 1
+                    key_index = (start_index + attempt) % len(api_keys)
+                    key = api_keys[key_index]
+                    headers = (
+                        {"x-goog-api-key": key}
+                        if platform == "google"
+                        else {"Authorization": f"Bearer {key}"}
+                    )
+                    response_text = ""
+                    error = ""
+                    try:
+                        async with session.post(
+                            endpoint, json=payload, headers=headers
+                        ) as response:
+                            response_text = await response.text()
+                            if response.status != 200:
+                                error = f"HTTP {response.status}"
+                    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                        error = str(exc)
+                    if not error:
+                        try:
+                            probability = float(
+                                json.loads(response_text)["answers"]["directed"]["noul"]
+                            )
+                            # Keep using the key that worked for the next request.
+                            self._decision_key_index[platform] = key_index
+                            logger.debug(
+                                f"[smart_fish] decision probability={probability:.3f} "
+                                f"threshold={threshold}"
+                            )
+                            break
+                        except (ValueError, KeyError, TypeError):
+                            error = "无法解析 answers.directed.noul"
+                    logger.warning(
+                        f"[smart_fish] decision judge attempt {attempt + 1}/{attempts} "
+                        f"key {key_index + 1}/{len(api_keys)} failed: {error}"
+                        + (f" {response_text[:200]}" if response_text else "")
+                    )
+                else:
+                    # No key worked in this request; resume from the next key
+                    # on the following request instead of retrying the same ones.
+                    self._decision_key_index[platform] = (start_index + attempts) % len(
+                        api_keys
+                    )
+
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        return {
+            "platform": platform,
+            "endpoint": endpoint,
+            "model": model_id,
+            "threshold": threshold,
+            "request": request_info,
+            "response": response_text,
+            "probability": probability,
+            "error": error,
+            "attempts": attempts_used,
+            "duration_ms": duration_ms,
+        }
+
     async def _judge_decision(
         self,
         event: AstrMessageEvent,
@@ -1175,79 +1377,13 @@ class SmartReplyPlugin(Star):
         Returns:
             True when the returned probability reaches the configured threshold.
         """
-        started = time.perf_counter()
-        platform = str(judge_config.get("platform") or "tokenrhythm").strip().lower()
-        if platform not in DECISION_PLATFORMS:
-            platform = "tokenrhythm"
-        preset = DECISION_PLATFORMS[platform]
-        api_key = str(judge_config.get(f"{platform}_api_key") or "").strip()
-        endpoint = str(judge_config.get(f"{platform}_api_base") or "").strip()
-        endpoint = (endpoint or preset["base"]).rstrip("/")
-        if not endpoint.endswith(("/decision", "/systemone")):
-            endpoint += preset["path"]
-        model_id = (
-            str(judge_config.get(f"{platform}_model_id") or "").strip()
-            or preset["model"]
-        )
-        question = str(
-            judge_config.get("decision_question") or DEFAULT_DECISION_QUESTION
-        )
-        try:
-            threshold = float(judge_config.get("threshold", 0.5))
-        except (TypeError, ValueError):
-            threshold = 0.5
-
-        state_text = f"最近群聊：\n{context_text}\n\n当前消息：\n{message}"
-        payload: dict[str, Any] = {
-            "model": model_id,
-            "state": state_text,
-            "questions": {"directed": {"type": "noul", "instructions": question}},
-        }
-        headers = {"Authorization": f"Bearer {api_key}"}
-
-        request_info: dict[str, Any] = dict(payload)
-        request_info["threshold"] = threshold
-
-        response_text = ""
-        probability: float | None = None
-        error = ""
-        if not api_key:
-            error = "未配置 API Key"
-            logger.warning("[smart_fish] decision judge enabled but api_key is empty")
-        else:
-            try:
-                timeout = aiohttp.ClientTimeout(total=20)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.post(
-                        endpoint, json=payload, headers=headers
-                    ) as response:
-                        response_text = await response.text()
-                        if response.status != 200:
-                            error = f"HTTP {response.status}"
-                            logger.warning(
-                                f"[smart_fish] decision judge HTTP "
-                                f"{response.status}: {response_text[:200]}"
-                            )
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                error = str(exc)
-                logger.warning(f"[smart_fish] decision judge request failed: {exc}")
-            if not error:
-                try:
-                    probability = float(
-                        json.loads(response_text)["answers"]["directed"]["noul"]
-                    )
-                    logger.debug(
-                        f"[smart_fish] decision probability={probability:.3f} "
-                        f"threshold={threshold}"
-                    )
-                except (ValueError, KeyError, TypeError):
-                    error = "无法解析 answers.directed.noul"
-                    logger.warning(
-                        f"[smart_fish] unexpected decision answer: {response_text[:200]}"
-                    )
-
+        call = await self._request_decision(judge_config, context_text, message)
+        platform = call["platform"]
+        probability = call["probability"]
+        threshold = call["threshold"]
+        error = call["error"]
         result = probability is not None and probability >= threshold
-        duration_ms = int((time.perf_counter() - started) * 1000)
+        duration_ms = call["duration_ms"]
         probability_text = (
             f"{probability:.3f}" if probability is not None else "unknown"
         )
@@ -1262,15 +1398,15 @@ class SmartReplyPlugin(Star):
             {
                 "mode": "decision",
                 "platform": platform,
-                "endpoint": endpoint,
+                "endpoint": call["endpoint"],
                 "provider": "",
-                "model": model_id,
+                "model": call["model"],
                 "threshold": threshold,
                 "session": event.unified_msg_origin,
                 "sender": f"{event.get_sender_name()}({event.get_sender_id()})",
                 "message": message[:500],
-                "request": request_info,
-                "response": response_text[:4000],
+                "request": call["request"],
+                "response": call["response"][:4000],
                 "probability": probability,
                 "result": result,
                 "error": error,

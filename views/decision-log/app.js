@@ -6,6 +6,9 @@ const autoEl = document.getElementById("auto");
 const modalEl = document.getElementById("modal");
 const modalMetaEl = document.getElementById("modal-meta");
 const modalBodyEl = document.getElementById("modal-body");
+const testMessageEl = document.getElementById("test-message");
+const testResultEl = document.getElementById("test-result");
+const testRunEl = document.getElementById("test-run");
 
 const REFRESH_MS = 5000;
 let loading = false;
@@ -191,9 +194,84 @@ async function clearRecords() {
   }
 }
 
+function renderTestResult(data) {
+  const meta = [];
+  const threshold = Number(data.threshold ?? 0);
+  const attempts = data.attempts ?? "-";
+  const duration = data.duration_ms ?? "-";
+  if (data.ok) {
+    const probability = Number(data.probability);
+    meta.push(
+      '<span class="badge result-ok">JEV 可用</span>',
+      `<span class="badge">${escapeHtml(data.platform || "-")}</span>`,
+      `<span class="badge">${escapeHtml(data.model || "-")}</span>`,
+      `<span class="metric">概率 ${probability.toFixed(3)} / 阈值 ${threshold.toFixed(2)} · ${
+        data.result ? "会回复" : "不回复"
+      }</span>`,
+      `<span class="metric">尝试 ${attempts} 次 · 耗时 ${duration} ms</span>`,
+    );
+  } else {
+    meta.push(
+      '<span class="badge result-error">JEV 不可用</span>',
+    );
+    if (data.platform) {
+      meta.push(`<span class="badge">${escapeHtml(data.platform)}</span>`);
+    }
+    if (data.model) {
+      meta.push(`<span class="badge">${escapeHtml(data.model)}</span>`);
+    }
+    meta.push(
+      `<span class="metric">尝试 ${attempts} 次 · 耗时 ${duration} ms</span>`,
+    );
+  }
+  const extra = [];
+  if (data.error) {
+    extra.push(`<div class="error-text">${escapeHtml(data.error)}</div>`);
+  }
+  if (data.endpoint) {
+    extra.push(`<div class="test-endpoint">${escapeHtml(data.endpoint)}</div>`);
+  }
+  if (data.response) {
+    extra.push(
+      `<details class="test-raw"><summary>原始返回</summary><pre>${escapeHtml(
+        data.response,
+      )}</pre></details>`,
+    );
+  }
+  return `<div class="row">${meta.join("")}</div>${extra.join("")}`;
+}
+
+async function testDecision() {
+  if (!bridge) return;
+  testRunEl.disabled = true;
+  testResultEl.textContent = "测试中…";
+  testResultEl.className = "test-result";
+  try {
+    const data = await bridge.apiPost("decision/test", {
+      message: testMessageEl.value.trim(),
+    });
+    testResultEl.className = `test-result ${
+      data?.ok ? "tester-ok" : "tester-error"
+    }`;
+    testResultEl.innerHTML = renderTestResult(data || {});
+  } catch (error) {
+    testResultEl.className = "test-result tester-error";
+    testResultEl.textContent = `测试失败：${error.message}`;
+  } finally {
+    testRunEl.disabled = false;
+  }
+}
+
 document.getElementById("refresh").addEventListener("click", load);
 document.getElementById("clear").addEventListener("click", clearRecords);
 document.getElementById("modal-close").addEventListener("click", closeDetail);
+testRunEl.addEventListener("click", testDecision);
+testMessageEl.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    testDecision();
+  }
+});
 
 // Records are re-rendered on every auto refresh, so details live in a modal
 // that keeps its open state instead of an inline <details> element.

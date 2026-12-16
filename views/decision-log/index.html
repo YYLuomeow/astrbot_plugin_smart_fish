@@ -114,6 +114,67 @@
         font-size: 13px;
       }
 
+      button:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+
+      .tester {
+        margin-bottom: 16px;
+        padding: 14px 16px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--card);
+      }
+
+      .tester-row {
+        display: flex;
+        gap: 8px;
+      }
+
+      .test-input {
+        flex: 1;
+        min-width: 0;
+        padding: 6px 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--text);
+        font-size: 13px;
+      }
+
+      .test-result {
+        margin-top: 10px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .test-result:empty {
+        display: none;
+      }
+
+      .test-endpoint {
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 12px;
+        word-break: break-all;
+      }
+
+      .test-raw {
+        margin-top: 8px;
+      }
+
+      .test-raw summary {
+        color: var(--accent);
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .test-raw pre {
+        margin-top: 6px;
+        max-height: 160px;
+      }
+
       .card {
         margin-bottom: 12px;
         padding: 14px 16px;
@@ -362,6 +423,19 @@
         <button type="button" id="clear" class="danger">清空记录</button>
       </div>
     </header>
+    <section class="tester">
+      <div class="tester-row">
+        <input
+          type="text"
+          id="test-message"
+          class="test-input"
+          value="测试：今晚一起打游戏吗？"
+          placeholder="输入用于测试 JEV 决策模型的消息"
+        />
+        <button type="button" id="test-run">测试 JEV</button>
+      </div>
+      <div class="test-result" id="test-result"></div>
+    </section>
     <p class="status" id="status">加载中…</p>
     <main id="list"></main>
     <div class="modal" id="modal">
