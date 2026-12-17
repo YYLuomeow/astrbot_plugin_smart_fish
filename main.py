@@ -849,6 +849,31 @@ class SmartReplyPlugin(Star):
             logger.info("[smart_fish] judgement cancelled by a newer message")
         pending["task"] = None
 
+        # A new image supersedes the sender's running reply immediately instead
+        # of waiting for its own OCR and wake-word check. This stops the old
+        # generation before it starts sending, so both images can be merged into
+        # one reply without adding a waiting window.
+        if image_urls:
+            active = state.get("generation")
+            if (
+                active is not None
+                and active.get("sender") == sender
+                and not active.get("superseded")
+                and not active.get("finished")
+            ):
+                active["superseded"] = True
+                pending["carried"].append(
+                    {
+                        "prompt": active["prompt"],
+                        "ocr_text": active["ocr_text"],
+                        "image_urls": list(active["image_urls"]),
+                    }
+                )
+                old_event = active["event"]
+                old_event.set_extra("_smart_fish_superseded", True)
+                old_event.set_extra("agent_stop_requested", True)
+                old_event.stop_event()
+
         debounce_config = self.config.get("debounce") or {}
         if debounce_config.get("enabled", True):
             try:
@@ -916,36 +941,54 @@ class SmartReplyPlugin(Star):
             # A newer message arrived while converting images, let it answer.
             return
 
+        publish_ocr = True
         if reply_images and not directed and ocr_enabled:
             wake_words = [
                 str(word) for word in ocr_config.get("wake_words") or [] if str(word)
             ]
             hit = next((word for word in wake_words if word in ocr_text), "")
             if not hit:
-                logger.info(
-                    "[smart_fish] image text has no wake word, ignored"
-                    f" text={ocr_text[:80]!r}"
-                )
-                record_id = self._record_judgement(
-                    {
-                        "mode": "image",
-                        "reason": "no_wake_word",
-                        "session": event.unified_msg_origin,
-                        "sender": f"{event.get_sender_name()}({event.get_sender_id()})",
-                        "message": readable or "[图片]",
-                        "request": {"image_text": ocr_text},
-                        "response": "",
-                        "result": False,
-                    }
-                )
-                event.set_extra("_smart_fish_record_id", record_id)
-                if pending["seq"] == sequence:
-                    pending["texts"].clear()
-                    pending["images"].clear()
-                    pending["carried"].clear()
-                return
-            directed_reasons.append(f"image_wake:{hit}")
-            directed = True
+                if pending["carried"]:
+                    logger.info(
+                        "[smart_fish] image text has no wake word; "
+                        "restoring interrupted reply"
+                    )
+                    # The unrelated image must not reach the model, but the reply
+                    # interrupted when the image arrived still has to be sent.
+                    prompt = ""
+                    readable = ""
+                    ocr_text = ""
+                    reply_images = []
+                    image_only = False
+                    publish_ocr = False
+                    directed_reasons.append("restore_carried")
+                    directed = True
+                else:
+                    logger.info(
+                        "[smart_fish] image text has no wake word, ignored"
+                        f" text={ocr_text[:80]!r}"
+                    )
+                    record_id = self._record_judgement(
+                        {
+                            "mode": "image",
+                            "reason": "no_wake_word",
+                            "session": event.unified_msg_origin,
+                            "sender": f"{event.get_sender_name()}({event.get_sender_id()})",
+                            "message": readable or "[图片]",
+                            "request": {"image_text": ocr_text},
+                            "response": "",
+                            "result": False,
+                        }
+                    )
+                    event.set_extra("_smart_fish_record_id", record_id)
+                    if pending["seq"] == sequence:
+                        pending["texts"].clear()
+                        pending["images"].clear()
+                        pending["carried"].clear()
+                    return
+            else:
+                directed_reasons.append(f"image_wake:{hit}")
+                directed = True
 
         if directed:
             logger.info(
@@ -1073,7 +1116,7 @@ class SmartReplyPlugin(Star):
             pending["texts"].clear()
             pending["images"].clear()
             pending["carried"].clear()
-            if merged_ocr:
+            if merged_ocr and publish_ocr:
                 # Publish the converted description in the event text so plugins
                 # that read ``message_str`` (memory recall, meme selection, notice
                 # handlers) see the real content. Image components are left as is,
