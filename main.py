@@ -832,7 +832,8 @@ class SmartReplyPlugin(Star):
             state["active_sender"] = ""
 
         pending = state["pending"].setdefault(
-            sender, {"seq": 0, "texts": [], "images": [], "task": None}
+            sender,
+            {"seq": 0, "texts": [], "images": [], "carried": [], "task": None},
         )
         pending["seq"] += 1
         sequence = pending["seq"]
@@ -941,6 +942,7 @@ class SmartReplyPlugin(Star):
                 if pending["seq"] == sequence:
                     pending["texts"].clear()
                     pending["images"].clear()
+                    pending["carried"].clear()
                 return
             directed_reasons.append(f"image_wake:{hit}")
             directed = True
@@ -1002,20 +1004,36 @@ class SmartReplyPlugin(Star):
                 if pending["seq"] == sequence:
                     pending["texts"].clear()
                     pending["images"].clear()
+                    pending["carried"].clear()
                 return
 
         if pending["seq"] != sequence:
             # A newer message arrived while judging; it will merge and answer.
             return
 
-        if ocr_text:
-            # Publish the converted description in the event text so plugins
-            # that read ``message_str`` (memory recall, meme selection, notice
-            # handlers) see the real content. Image components are left as is,
-            # so consumers that need the original file keep working.
-            event.message_str = "\n".join(
-                part for part in (event.message_str.strip(), ocr_text) if part
+        # A confirmed reply supersedes the same sender's reply that is still
+        # generating. Move that turn's prompt into this buffer so the regenerated
+        # reply covers both messages, then stop only the old generation. Other
+        # events waiting in debounce or judgement are left untouched.
+        active = state.get("generation")
+        if (
+            active is not None
+            and active.get("sender") == sender
+            and not active.get("superseded")
+            and not active.get("finished")
+        ):
+            active["superseded"] = True
+            pending["carried"].append(
+                {
+                    "prompt": active["prompt"],
+                    "ocr_text": active["ocr_text"],
+                    "image_urls": list(active["image_urls"]),
+                }
             )
+            old_event = active["event"]
+            old_event.set_extra("_smart_fish_superseded", True)
+            old_event.set_extra("agent_stop_requested", True)
+            old_event.stop_event()
 
         state["active_sender"] = sender
         event.set_extra("_smart_fish", True)
@@ -1034,16 +1052,55 @@ class SmartReplyPlugin(Star):
                 # A newer message arrived while this turn waited in the queue. Its
                 # prompt already merged this text, so it answers instead.
                 return
+            carried = list(pending["carried"])
+            carried_prompts = [
+                str(item.get("prompt") or "") for item in carried if item.get("prompt")
+            ]
+            ocr_parts = [str(item.get("ocr_text") or "") for item in carried]
+            ocr_parts.append(ocr_text)
+            merged_ocr = "\n".join(part for part in ocr_parts if part).strip()
+            final_prompt = "\n".join(
+                part for part in (*carried_prompts, prompt) if part
+            ).strip()
+            final_images: list[str] = []
+            for item in carried:
+                final_images.extend(item.get("image_urls") or [])
+            if not ocr_text:
+                final_images.extend(reply_images)
+            final_images = list(dict.fromkeys(path for path in final_images if path))
             # Consume the buffered messages when the turn starts: a message sent
             # while this reply generates must not merge them a second time.
             pending["texts"].clear()
             pending["images"].clear()
-            conversation = await self._get_conversation(event)
-            yield event.request_llm(
-                prompt=prompt,
-                image_urls=None if ocr_text else (reply_images or None),
-                conversation=conversation,
-            )
+            pending["carried"].clear()
+            if merged_ocr:
+                # Publish the converted description in the event text so plugins
+                # that read ``message_str`` (memory recall, meme selection, notice
+                # handlers) see the real content. Image components are left as is,
+                # so consumers that need the original file keep working.
+                event.message_str = "\n".join(
+                    part for part in (event.message_str.strip(), merged_ocr) if part
+                )
+            record = {
+                "event": event,
+                "sender": sender,
+                "prompt": final_prompt,
+                "ocr_text": merged_ocr,
+                "image_urls": list(final_images),
+                "superseded": False,
+                "finished": False,
+            }
+            state["generation"] = record
+            try:
+                conversation = await self._get_conversation(event)
+                yield event.request_llm(
+                    prompt=final_prompt,
+                    image_urls=final_images or None,
+                    conversation=conversation,
+                )
+            finally:
+                if state.get("generation") is record:
+                    state["generation"] = None
 
         if state["active_sender"] == sender:
             state["active_sender"] = ""
@@ -2003,7 +2060,13 @@ class SmartReplyPlugin(Star):
         """
         if not event.get_extra("_smart_fish"):
             return
-        if event.get_extra("agent_user_aborted"):
+        state = self._state(event.unified_msg_origin)
+        generation = state.get("generation")
+        if generation is not None and generation.get("event") is event:
+            generation["finished"] = True
+        if event.get_extra("agent_user_aborted") or event.get_extra(
+            "_smart_fish_superseded"
+        ):
             logger.debug(
                 f"[smart_fish] dropped stale reply for {event.unified_msg_origin}"
             )
@@ -2019,7 +2082,6 @@ class SmartReplyPlugin(Star):
         if not bot_text:
             return
         # Record the bot reply so later judgements see both sides of the chat.
-        state = self._state(event.unified_msg_origin)
         state["recent"].append(f"[机器人] {event.get_self_id()}: {bot_text[:200]}")
 
         # Fill the sent reply into its decision record for the plugin view.
