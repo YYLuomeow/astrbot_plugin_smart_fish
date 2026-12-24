@@ -18,7 +18,9 @@ import hashlib
 import json
 import math
 import re
+import shutil
 import time
+import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,7 +31,7 @@ from PIL import Image as PILImage
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import At, Image, Plain, Poke, Reply
+from astrbot.api.message_components import At, File, Image, Plain, Poke, Reply, Video
 from astrbot.api.platform import MessageType
 from astrbot.api.provider import Provider, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
@@ -59,6 +61,17 @@ DEFAULT_IMAGE_TEXT_CACHE_LIMIT = 200
 CONTEXT_MESSAGE_LIMIT = 100
 # Number of recent chat lines injected as temporary context for a reply.
 CONTEXT_INJECT_LIMIT = 30
+VIDEO_SUFFIXES = {
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".avi",
+    ".webm",
+    ".flv",
+    ".m4v",
+    ".3gp",
+    ".wmv",
+}
 
 DEFAULT_JUDGE_PROMPT = (
     "下面是一段 QQ 群聊记录：\n"
@@ -729,6 +742,97 @@ class SmartReplyPlugin(Star):
             conversation = await self._get_conversation(event)
             yield event.request_llm(prompt=prompt, conversation=conversation)
 
+    @staticmethod
+    def _is_video_file_name(name: str) -> bool:
+        """Return True when a file name looks like a video attachment."""
+        return Path(str(name or "")).suffix.lower() in VIDEO_SUFFIXES
+
+    async def _probe_video_duration(self, ffprobe: str, path: str) -> float:
+        """Read a video duration in seconds with ffprobe."""
+        proc = await asyncio.create_subprocess_exec(
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+            path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await proc.communicate()
+        try:
+            duration = float((out or b"").decode(errors="ignore").strip())
+        except ValueError:
+            return 0.0
+        return duration if duration > 0 else 9.0
+
+    async def _extract_video_frames(self, path: str) -> list[str]:
+        """Extract up to three evenly spaced frames from a video file."""
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            logger.warning(
+                "[smart_fish] ffmpeg/ffprobe not found; cannot read video frames"
+            )
+            return []
+        if not path or not Path(path).exists():
+            logger.warning(f"[smart_fish] video file not found: {path}")
+            return []
+        try:
+            duration = await self._probe_video_duration(ffprobe, path)
+            if duration <= 1.0:
+                times = [0.0]
+            else:
+                times = [
+                    max(0.0, min(duration - 0.1, duration * fraction))
+                    for fraction in (0.15, 0.5, 0.85)
+                ]
+            out_dir = (
+                Path(get_astrbot_temp_path())
+                / f"smart_fish_video_{uuid.uuid4().hex[:8]}"
+            )
+            out_dir.mkdir(parents=True, exist_ok=True)
+            frames: list[str] = []
+            for index, seconds in enumerate(times, 1):
+                out_path = out_dir / f"frame_{index:02d}.jpg"
+                proc = await asyncio.create_subprocess_exec(
+                    ffmpeg,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{seconds:.2f}",
+                    "-i",
+                    path,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=480:-2",
+                    "-q:v",
+                    "4",
+                    str(out_path),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, err = await proc.communicate()
+                if (
+                    proc.returncode == 0
+                    and out_path.exists()
+                    and out_path.stat().st_size > 0
+                ):
+                    frames.append(str(out_path))
+                else:
+                    logger.warning(
+                        "[smart_fish] video frame extraction failed: "
+                        f"{err.decode(errors='ignore')[:200]}"
+                    )
+            return frames
+        except Exception as exc:  # noqa: BLE001 - video parsing is best-effort
+            logger.warning(f"[smart_fish] video read failed: {exc}")
+            return []
+
     async def _handle_message(self, event: AstrMessageEvent, messages: list):
         """Judge, debounce and forward a user message to the LLM pipeline.
 
@@ -752,6 +856,7 @@ class SmartReplyPlugin(Star):
 
         image_urls: list[str] = []
         parts: list[str] = []
+        has_video = False
         for comp in messages:
             if isinstance(comp, Plain):
                 parts.append(comp.text)
@@ -764,11 +869,31 @@ class SmartReplyPlugin(Star):
                         self._image_url_by_path[path] = str(comp.url)
                 except Exception as exc:  # noqa: BLE001 - skip unreachable images
                     logger.warning(f"[smart_fish] image download failed: {exc}")
+            elif isinstance(comp, Video) or (
+                isinstance(comp, File)
+                and self._is_video_file_name(getattr(comp, "name", ""))
+            ):
+                has_video = True
+                parts.append("[视频]")
+                try:
+                    video_path = (
+                        await comp.convert_to_file_path()
+                        if isinstance(comp, Video)
+                        else await comp.get_file()
+                    )
+                except Exception as exc:  # noqa: BLE001 - skip unreachable videos
+                    logger.warning(f"[smart_fish] video download failed: {exc}")
+                    video_path = ""
+                if video_path:
+                    image_urls.extend(await self._extract_video_frames(video_path))
+            elif isinstance(comp, File):
+                file_name = str(getattr(comp, "name", "") or "")
+                parts.append(f"[文件:{file_name}]" if file_name else "[文件]")
             elif isinstance(comp, At):
                 parts.append(f"@{comp.name or comp.qq}")
             elif isinstance(comp, Reply):
                 parts.append("[引用]")
-        if not text and not image_urls:
+        if not text and not image_urls and not has_video:
             return
 
         state = self._state(umo)
@@ -839,6 +964,8 @@ class SmartReplyPlugin(Star):
         sequence = pending["seq"]
         if text:
             pending["texts"].append(text)
+        if has_video:
+            pending["texts"].append("[视频]")
         pending["images"].extend(image_urls)
 
         # A newer message supersedes a judgement that is still running for this
@@ -933,9 +1060,17 @@ class SmartReplyPlugin(Star):
         for path in reply_images:
             self._image_url_by_path.pop(path, None)
 
-        prompt = "\n".join(part for part in (readable, ocr_text) if part).strip()
-        prompt = prompt or "[用户发送了图片]"
-        image_only = bool(reply_images) and not readable and not ocr_text
+        video_present = "[视频]" in text_part
+        prompt_parts = []
+        if video_present:
+            prompt_parts.append("[用户发送了视频]")
+        prompt_parts.extend(part for part in (readable, ocr_text) if part)
+        prompt = "\n".join(prompt_parts).strip()
+        if not prompt:
+            prompt = "[用户发送了图片]" if reply_images else "[用户发送了非文本消息]"
+        image_only = (
+            bool(reply_images) and not readable and not ocr_text and not video_present
+        )
 
         if pending["seq"] != sequence:
             # A newer message arrived while converting images, let it answer.
