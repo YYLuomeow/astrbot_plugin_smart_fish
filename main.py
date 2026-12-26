@@ -662,6 +662,17 @@ class SmartReplyPlugin(Star):
         if await self._should_ignore_private_message(event, messages):
             event.should_call_llm(True)
             return
+        # A message that mentions other people without mentioning the bot is
+        # not addressed to the bot, even if it contains an alias in text.
+        if not event.is_private_chat():
+            at_targets = [str(comp.qq) for comp in messages if isinstance(comp, At)]
+            if at_targets and str(event.get_self_id()) not in at_targets:
+                logger.info(
+                    f"[smart_fish] ignored message mentioning others "
+                    f"sender={event.get_sender_id()} targets={','.join(at_targets)}"
+                )
+                event.should_call_llm(True)
+                return
         # Real traffic resets the idle timer used by proactive chat.
         self._proactive.note_activity(event.unified_msg_origin)
         # This plugin owns the reply decision, so the default LLM call is blocked.
