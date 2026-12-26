@@ -14,24 +14,39 @@ the regular pipeline (``respond.stage: Prepare to send``).
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import math
+import random
 import re
 import shutil
 import time
 import uuid
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 from PIL import Image as PILImage
 
 from astrbot.api import logger
-from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import At, File, Image, Plain, Poke, Reply, Video
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.message_components import (
+    At,
+    File,
+    Forward,
+    Image,
+    Json,
+    Node,
+    Nodes,
+    Plain,
+    Poke,
+    Reply,
+    Video,
+)
 from astrbot.api.platform import MessageType
 from astrbot.api.provider import Provider, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
@@ -72,6 +87,13 @@ VIDEO_SUFFIXES = {
     ".3gp",
     ".wmv",
 }
+# Merged forward messages are expanded into compact text for the model.
+MAX_FORWARD_NODES = 30
+MAX_FORWARD_CHARS = 1500
+MAX_FORWARD_NODE_CHARS = 300
+MAX_FORWARD_DEPTH = 2
+MAX_FORWARD_IMAGES = 6
+MAX_FORWARD_IMAGE_BYTES = 20 * 1024 * 1024
 
 DEFAULT_JUDGE_PROMPT = (
     "下面是一段 QQ 群聊记录：\n"
@@ -384,6 +406,9 @@ class SmartReplyPlugin(Star):
             "Test the configured JEV decision model",
         )
         self._proactive = ProactiveChatter(self, StarTools.get_data_dir(PLUGIN_NAME))
+        self._repeat_states: dict[str, dict[str, Any]] = {}
+        self._repeat_tasks: set[asyncio.Task[Any]] = set()
+        self._friend_cache: dict[str, tuple[float, set[str]]] = {}
 
     async def initialize(self) -> None:
         """Start the proactive chat scheduler when the plugin is loaded."""
@@ -392,6 +417,11 @@ class SmartReplyPlugin(Star):
     async def terminate(self) -> None:
         """Stop the proactive scheduler before the plugin is unloaded."""
         await self._proactive.stop()
+        for task in list(self._repeat_tasks):
+            task.cancel()
+        self._repeat_tasks.clear()
+        self._repeat_states.clear()
+        self._friend_cache.clear()
 
     def _record_judgement(self, record: dict[str, Any]) -> int:
         """Append one judgement record shown by the plugin view.
@@ -628,18 +658,662 @@ class SmartReplyPlugin(Star):
         # judging them would make the bot reply to itself.
         if str(event.get_sender_id()) == str(event.get_self_id()):
             return
+        messages = event.get_messages()
+        if await self._should_ignore_private_message(event, messages):
+            event.should_call_llm(True)
+            return
         # Real traffic resets the idle timer used by proactive chat.
         self._proactive.note_activity(event.unified_msg_origin)
         # This plugin owns the reply decision, so the default LLM call is blocked.
         event.should_call_llm(True)
 
-        messages = event.get_messages()
         if any(isinstance(comp, Poke) for comp in messages):
             async for request in self._handle_poke(event, messages):
                 yield request
             return
+        self._maybe_schedule_repeat(event, messages)
         async for request in self._handle_message(event, messages):
             yield request
+
+    @staticmethod
+    def _raw_private_sub_type(event: AstrMessageEvent) -> str:
+        """Read the OneBot private sub_type from the raw platform event."""
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict):
+            return str(raw.get("sub_type") or "")
+        getter = getattr(raw, "get", None)
+        if callable(getter):
+            try:
+                return str(getter("sub_type") or "")
+            except Exception:  # noqa: BLE001 - raw event shape is optional
+                return ""
+        return ""
+
+    async def _private_sender_is_friend(self, event: AstrMessageEvent) -> bool:
+        """Check whether a private sender is in the bot's friend list."""
+        sender_id = str(event.get_sender_id() or "")
+        if not sender_id:
+            return False
+        bot = getattr(event, "bot", None)
+        if bot is None:
+            return False
+        key = f"{event.get_platform_id()}:{event.get_self_id()}"
+        now = time.time()
+        cached = self._friend_cache.get(key)
+        if cached is None or now - cached[0] >= 300:
+            try:
+                data = await bot.call_action("get_friend_list")
+            except Exception as exc:  # noqa: BLE001 - fail closed for service messages
+                logger.debug(f"[smart_fish] get_friend_list failed: {exc}")
+                return False
+            friends: set[str] = set()
+            items = data
+            if isinstance(data, dict):
+                items = data.get("friends") or data.get("list") or []
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        uid = item.get("user_id") or item.get("uin")
+                        if uid is not None:
+                            friends.add(str(uid))
+            self._friend_cache[key] = (now, friends)
+            cached = (now, friends)
+        return sender_id in cached[1]
+
+    async def _should_ignore_private_message(
+        self, event: AstrMessageEvent, messages: list
+    ) -> bool:
+        """Ignore private messages from official/service accounts and strangers.
+
+        Official accounts, mail reminders, and system notifications arrive as
+        private messages but cannot receive replies ("please add them as a
+        friend first"). They usually carry no real nickname or use the QQ number
+        as their name, so they are dropped before any reply pipeline work.
+        Card-only messages from senders outside the friend list are ignored too.
+        """
+        if not event.is_private_chat():
+            return False
+        sender_id = str(event.get_sender_id() or "")
+        sender_name = str(event.get_sender_name() or "").strip()
+        sub_type = self._raw_private_sub_type(event)
+        if not sender_name or sender_name == sender_id:
+            logger.info(
+                f"[smart_fish] ignored service private message sender={sender_id} "
+                f"name={sender_name!r} sub_type={sub_type!r}"
+            )
+            return True
+        has_card = False
+        card_only = True
+        for comp in messages:
+            if isinstance(comp, Json):
+                has_card = True
+                continue
+            if isinstance(comp, Plain):
+                if str(comp.text or "").strip():
+                    card_only = False
+                    break
+                continue
+            card_only = False
+            break
+        if not has_card or not card_only:
+            return False
+        is_friend = await self._private_sender_is_friend(event)
+        if is_friend or sub_type == "group":
+            return False
+        logger.info(
+            f"[smart_fish] ignored private card sender={sender_id} "
+            f"name={sender_name!r} sub_type={sub_type!r} friend={is_friend}"
+        )
+        return True
+
+    @staticmethod
+    def _format_json_card(data: Any) -> str:
+        """Extract a short readable description from a QQ JSON card component."""
+        if not isinstance(data, dict):
+            return ""
+        outer = data
+        card = data
+        nested = data.get("data")
+        if isinstance(nested, str):
+            try:
+                parsed = json.loads(nested)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                card = parsed
+        elif isinstance(nested, dict):
+            card = nested
+        sources: list[dict[str, Any]] = [outer]
+        if card is not outer:
+            sources.append(card)
+        meta = card.get("meta") or outer.get("meta")
+        if isinstance(meta, dict):
+            sources.extend(value for value in meta.values() if isinstance(value, dict))
+        fields: list[str] = []
+        for source in sources:
+            for key in ("prompt", "title", "desc", "summary", "description"):
+                value = source.get(key)
+                if not isinstance(value, str):
+                    continue
+                text = " ".join(value.split())
+                if text and text not in fields:
+                    fields.append(text)
+            for key in ("qqdocurl", "jumpUrl", "url"):
+                value = source.get(key)
+                if (
+                    isinstance(value, str)
+                    and value.startswith("http")
+                    and value not in fields
+                ):
+                    fields.append(value)
+            if len(fields) >= 5:
+                break
+        if not fields:
+            return ""
+        text = " | ".join(field[:120] for field in fields[:5])
+        return f"[卡片] {text[:300]}"
+
+    @staticmethod
+    def _bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
+        """Parse an integer setting safely and clamp it to the allowed range."""
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            number = default
+        return max(minimum, min(number, maximum))
+
+    def _forward_config(self) -> dict[str, Any]:
+        """Return normalized merged-forward limits from plugin settings."""
+        raw = self.config.get("forward")
+        if not isinstance(raw, dict):
+            raw = {}
+        return {
+            "enabled": bool(raw.get("enabled", True)),
+            "max_nodes": self._bounded_int(
+                raw.get("max_nodes"), MAX_FORWARD_NODES, 1, 100
+            ),
+            "max_depth": self._bounded_int(
+                raw.get("max_depth"), MAX_FORWARD_DEPTH, 0, 5
+            ),
+            "max_chars": self._bounded_int(
+                raw.get("max_chars"), MAX_FORWARD_CHARS, 100, 10000
+            ),
+            "node_max_chars": self._bounded_int(
+                raw.get("node_max_chars"), MAX_FORWARD_NODE_CHARS, 50, 2000
+            ),
+            "max_images": self._bounded_int(
+                raw.get("max_images"), MAX_FORWARD_IMAGES, 0, 20
+            ),
+            "max_image_bytes": self._bounded_int(raw.get("max_image_mb"), 20, 1, 100)
+            * 1024
+            * 1024,
+        }
+
+    @staticmethod
+    def _forward_payload_nodes(payload: Any) -> list[Any]:
+        """Return the node list from common OneBot get_forward_msg responses."""
+        if isinstance(payload, list):
+            return payload
+        if not isinstance(payload, dict):
+            return []
+        item_type = str(payload.get("type") or "").lower()
+        data = payload.get("data")
+        if item_type in {"node", "forward", "message"} and isinstance(data, dict):
+            return [payload]
+        for key in ("messages", "nodes"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+        message = payload.get("message")
+        if isinstance(message, list):
+            return message
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return SmartReplyPlugin._forward_payload_nodes(data)
+        if any(
+            key in payload
+            for key in (
+                "sender",
+                "nickname",
+                "name",
+                "user_id",
+                "uin",
+                "raw_message",
+            )
+        ) or isinstance(payload.get("content"), list):
+            return [payload]
+        return []
+
+    @staticmethod
+    def _forward_node_parts(item: Any) -> tuple[str, Any]:
+        """Return ``(sender_label, content)`` for one forward node."""
+        if not isinstance(item, dict):
+            return "未知用户", item
+        data = item.get("data")
+        if str(item.get("type") or "").lower() in {
+            "node",
+            "forward",
+            "message",
+        } and isinstance(data, dict):
+            source = data
+        else:
+            source = item
+        sender = source.get("sender")
+        if not isinstance(sender, dict):
+            sender = {}
+        name = (
+            sender.get("card")
+            or sender.get("nickname")
+            or source.get("nickname")
+            or source.get("name")
+            or ""
+        )
+        uid = sender.get("user_id") or source.get("user_id") or source.get("uin") or ""
+        content = source.get("content")
+        if content is None:
+            content = source.get("message")
+        if content is None and "raw_message" in source:
+            content = source.get("raw_message")
+        return str(name or uid or "未知用户"), content
+
+    @staticmethod
+    def _format_forward_segment(seg: Any) -> tuple[str, list[str]]:
+        """Convert one OneBot segment inside a forward node to short text."""
+        if isinstance(seg, str):
+            return seg, []
+        if not isinstance(seg, dict):
+            return "", []
+        seg_type = str(seg.get("type") or "").lower()
+        data = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+        if seg_type in {"text", "plain"}:
+            return str(data.get("text") or seg.get("text") or ""), []
+        if seg_type == "image":
+            urls: list[str] = []
+            for key in ("url", "file"):
+                value = str(data.get(key) or "")
+                if value.startswith(("http://", "https://")):
+                    urls.append(value)
+                    break
+            return "[图片]", urls
+        if seg_type in {"face", "mface"}:
+            return "[表情]", []
+        if seg_type == "at":
+            name = data.get("name") or data.get("qq") or ""
+            return f"@{name}", []
+        if seg_type == "reply":
+            return "[引用]", []
+        if seg_type == "record":
+            return "[语音]", []
+        if seg_type == "video":
+            return "[视频]", []
+        if seg_type == "file":
+            name = data.get("name") or data.get("file_name") or data.get("file") or ""
+            return (f"[文件:{name}]" if name else "[文件]"), []
+        if seg_type in {"json", "xml", "ark"}:
+            return "[卡片]", []
+        if seg_type in {"markdown", "markdown_plain"}:
+            return str(data.get("markdown") or data.get("content") or ""), []
+        if seg_type in {"forward", "node", "nodes"}:
+            return "[嵌套转发]", []
+        if seg_type in {"poke", "dice", "rps", "shake"}:
+            return f"[{seg_type}]", []
+        return "", []
+
+    def _format_forward_components(
+        self, comp: Any, limits: dict[str, Any] | None = None
+    ) -> str:
+        """Format pre-expanded AstrBot Node/Nodes components into text."""
+        limits = limits or self._forward_config()
+        nodes = comp.nodes if isinstance(comp, Nodes) else [comp]
+        lines: list[str] = []
+        for node in list(nodes)[: limits["max_nodes"]]:
+            label = str(
+                getattr(node, "name", "") or getattr(node, "uin", "") or "未知用户"
+            )
+            pieces: list[str] = []
+            for sub in getattr(node, "content", []) or []:
+                if isinstance(sub, Plain):
+                    pieces.append(str(sub.text or ""))
+                elif isinstance(sub, Image):
+                    pieces.append("[图片]")
+                elif isinstance(sub, At):
+                    pieces.append(
+                        f"@{getattr(sub, 'name', '') or getattr(sub, 'qq', '')}"
+                    )
+                elif isinstance(sub, File):
+                    file_name = str(getattr(sub, "name", "") or "")
+                    pieces.append(f"[文件:{file_name}]" if file_name else "[文件]")
+                else:
+                    seg_type = getattr(getattr(sub, "type", None), "value", None)
+                    pieces.append(f"[{seg_type or '消息'}]")
+            body = "".join(pieces).strip() or "[空消息]"
+            lines.append(f"{label}: {body[: limits['node_max_chars']]}")
+        if not lines:
+            return "合并转发消息"
+        text = "\n".join(lines)
+        return f"合并转发消息：\n{text[: limits['max_chars']]}"
+
+    def _raw_forward_id(self, event: AstrMessageEvent, comp: Any, index: int) -> str:
+        """Read a forward id, falling back to the raw OneBot message segment."""
+        value = getattr(comp, "id", None)
+        if value not in (None, ""):
+            return str(value)
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if raw is None or not hasattr(raw, "get"):
+            return ""
+        segments = raw.get("message")
+        if not isinstance(segments, list):
+            return ""
+        forward_segments = [
+            item
+            for item in segments
+            if isinstance(item, dict) and item.get("type") == "forward"
+        ]
+        if index >= len(forward_segments):
+            return ""
+        data = forward_segments[index].get("data")
+        if not isinstance(data, dict):
+            return ""
+        for key in ("id", "resid", "res_id", "forward_id"):
+            candidate = data.get(key)
+            if candidate not in (None, ""):
+                return str(candidate)
+        return ""
+
+    async def _call_event_action(
+        self, event: AstrMessageEvent, action: str, **params: Any
+    ) -> Any:
+        """Call one OneBot action through the event bot when available."""
+        bot = getattr(event, "bot", None)
+        if bot is None:
+            return None
+        call = getattr(bot, "call_action", None)
+        if not callable(call):
+            api = getattr(bot, "api", None)
+            call = getattr(api, "call_action", None)
+        if not callable(call):
+            return None
+        return await call(action, **params)
+
+    async def _fetch_forward_payload(
+        self, event: AstrMessageEvent, forward_id: str
+    ) -> Any:
+        """Fetch merged-forward content, accepting message_id or id parameter."""
+        if not forward_id:
+            return None
+        last_error = ""
+        for key in ("message_id", "id"):
+            try:
+                payload = await self._call_event_action(
+                    event, "get_forward_msg", **{key: forward_id}
+                )
+            except Exception as exc:  # noqa: BLE001 - try the other param name
+                last_error = str(exc)
+                continue
+            if payload:
+                return payload
+        if last_error:
+            logger.warning(
+                f"[smart_fish] get_forward_msg failed id={forward_id}: {last_error}"
+            )
+        return None
+
+    async def _download_forward_image(
+        self, url: str, max_bytes: int | None = None
+    ) -> str:
+        """Download one image nested in a forward message for captioning."""
+        url = str(url or "").strip()
+        if not url.startswith(("http://", "https://")):
+            return ""
+        byte_limit = max_bytes if max_bytes is not None else MAX_FORWARD_IMAGE_BYTES
+        suffix = Path(urlsplit(url).path).suffix.lower()
+        if suffix not in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}:
+            suffix = ".jpg"
+        target = (
+            Path(get_astrbot_temp_path())
+            / f"smart_fish_forward_{uuid.uuid4().hex[:16]}{suffix}"
+        )
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url) as response:
+                    if response.status != 200:
+                        return ""
+                    raw = await response.read()
+            if not raw or len(raw) > byte_limit:
+                return ""
+            target.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(target.write_bytes, raw)
+            return str(target)
+        except Exception as exc:  # noqa: BLE001 - forward images are optional
+            logger.debug(f"[smart_fish] forward image download failed: {exc}")
+            return ""
+
+    async def _render_forward_content(
+        self,
+        event: AstrMessageEvent,
+        content: Any,
+        image_urls: list[str],
+        depth: int,
+        limits: dict[str, Any],
+    ) -> str:
+        """Render one forward node's content (segments, text or nested forward)."""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, dict):
+            content = [content]
+        if not isinstance(content, list):
+            return ""
+        pieces: list[str] = []
+        for seg in content:
+            if isinstance(seg, str):
+                pieces.append(seg)
+                continue
+            if not isinstance(seg, dict):
+                continue
+            seg_type = str(seg.get("type") or "").lower()
+            data = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+            if seg_type in {"forward", "node", "nodes"} and depth < limits["max_depth"]:
+                nested_payload: Any = None
+                nested_id = str(
+                    data.get("id") or data.get("resid") or data.get("res_id") or ""
+                ).strip()
+                if nested_id:
+                    nested_payload = await self._fetch_forward_payload(event, nested_id)
+                elif seg_type in {"node", "nodes"} and (
+                    "nickname" in data or "name" in data or "uin" in data
+                ):
+                    nested_label, nested_content = self._forward_node_parts(seg)
+                    nested_body = await self._render_forward_content(
+                        event, nested_content, image_urls, depth + 1, limits
+                    )
+                    nested_body = " ".join(nested_body.split()).strip()
+                    if len(nested_body) > limits["node_max_chars"]:
+                        nested_body = nested_body[: limits["node_max_chars"]] + "…"
+                    pieces.append(
+                        f"[嵌套转发] {nested_label}: {nested_body or '[空消息]'}"
+                    )
+                    continue
+                elif isinstance(data.get("content"), list):
+                    nested_payload = {"messages": data.get("content")}
+                elif seg_type in {"node", "nodes"}:
+                    nested_payload = [seg]
+                if nested_payload is not None:
+                    nested = await self._render_forward_payload(
+                        event,
+                        nested_payload,
+                        image_urls,
+                        depth + 1,
+                        limits,
+                    )
+                    if nested:
+                        pieces.append(f"[嵌套转发]{nested}")
+                        continue
+                pieces.append("[嵌套转发]")
+                continue
+            text, urls = self._format_forward_segment(seg)
+            if text:
+                pieces.append(text)
+            for url in urls:
+                if len(image_urls) < limits["max_images"]:
+                    image_urls.append(url)
+        return "".join(pieces)
+
+    async def _render_forward_payload(
+        self,
+        event: AstrMessageEvent,
+        payload: Any,
+        image_urls: list[str],
+        depth: int = 0,
+        limits: dict[str, Any] | None = None,
+    ) -> str:
+        """Render a get_forward_msg response into compact ``昵称: 内容`` lines."""
+        limits = limits or self._forward_config()
+        nodes = self._forward_payload_nodes(payload)
+        lines: list[str] = []
+        for item in nodes[: limits["max_nodes"]]:
+            label, content = self._forward_node_parts(item)
+            body = await self._render_forward_content(
+                event, content, image_urls, depth, limits
+            )
+            body = " ".join(body.split()).strip()
+            if len(body) > limits["node_max_chars"]:
+                body = body[: limits["node_max_chars"]] + "…"
+            lines.append(f"{label}: {body or '[空消息]'}")
+        if len(nodes) > limits["max_nodes"]:
+            lines.append(f"…（仅显示前 {limits['max_nodes']} 条）")
+        text = "\n".join(lines).strip()
+        if len(text) > limits["max_chars"]:
+            text = text[: limits["max_chars"]].rstrip() + "…"
+        return text
+
+    @staticmethod
+    def _repeat_float(value: Any, default: float) -> float:
+        """Parse a repeat delay setting safely."""
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _maybe_schedule_repeat(self, event: AstrMessageEvent, messages: list) -> None:
+        """Schedule a delayed group repeat after repeated identical text."""
+        if event.get_message_type() != MessageType.GROUP_MESSAGE:
+            return
+        if self._is_blocked(event):
+            return
+        config = self.config.get("repeat") or {}
+        if not isinstance(config, dict) or not bool(config.get("enabled", True)):
+            return
+        state = self._repeat_states.setdefault(
+            event.unified_msg_origin,
+            {
+                "last_text": "",
+                "count": 0,
+                "triggered": False,
+                "cooldown_until": 0.0,
+                "chance": 0.0,
+            },
+        )
+        text_parts: list[str] = []
+        has_non_plain = False
+        for comp in messages:
+            if isinstance(comp, Plain):
+                text_parts.append(str(comp.text or ""))
+            else:
+                has_non_plain = True
+        text = "".join(text_parts).strip()
+        if has_non_plain or not text or len(text) > 200:
+            state["last_text"] = ""
+            state["count"] = 0
+            state["triggered"] = False
+            return
+        now = time.time()
+        if text == state.get("last_text"):
+            state["count"] = int(state.get("count", 0)) + 1
+        else:
+            state["last_text"] = text
+            state["count"] = 1
+            state["triggered"] = False
+            state["chance"] = 0.0
+        try:
+            threshold = int(config.get("threshold", 2))
+        except (TypeError, ValueError):
+            threshold = 2
+        threshold = max(2, threshold)
+        if state["count"] < threshold:
+            return
+        if state.get("triggered"):
+            return
+        cooldown_until = self._repeat_float(state.get("cooldown_until"), 0.0)
+        if now < cooldown_until:
+            return
+        base_chance = min(
+            1.0, max(0.0, self._repeat_float(config.get("base_probability"), 0.2))
+        )
+        chance = self._repeat_float(state.get("chance"), 0.0)
+        if chance <= 0.0:
+            chance = base_chance
+        chance = min(1.0, max(0.0, chance))
+        if random.random() >= chance:
+            growth_min = max(
+                0.0,
+                self._repeat_float(config.get("probability_growth_min"), 0.1),
+            )
+            growth_max = max(
+                growth_min,
+                self._repeat_float(config.get("probability_growth_max"), 0.1),
+            )
+            growth = random.uniform(growth_min, growth_max)
+            state["chance"] = min(1.0, chance + growth)
+            logger.debug(
+                f"[smart_fish] repeat roll missed umo={event.unified_msg_origin} "
+                f"chance={chance:g} next_chance={state['chance']:g}"
+            )
+            return
+        state["triggered"] = True
+        state["chance"] = 0.0
+        delay_min = max(0.0, self._repeat_float(config.get("min_delay_seconds"), 1.5))
+        delay_max = max(
+            delay_min, self._repeat_float(config.get("max_delay_seconds"), 5.0)
+        )
+        delay = random.uniform(delay_min, delay_max) if delay_max > 0 else 0.0
+        try:
+            cooldown = max(0, int(config.get("cooldown_seconds", 60)))
+        except (TypeError, ValueError):
+            cooldown = 60
+        state["cooldown_until"] = now + cooldown
+        self_id = str(event.get_self_id() or "bot")
+        task = asyncio.create_task(
+            self._send_repeat(event.unified_msg_origin, text, delay, self_id)
+        )
+        self._repeat_tasks.add(task)
+        task.add_done_callback(self._repeat_tasks.discard)
+
+    async def _send_repeat(
+        self, umo: str, text: str, delay: float, self_id: str
+    ) -> None:
+        """Wait the random delay and send one repeated group message."""
+        if delay > 0:
+            await asyncio.sleep(delay)
+        config = self.config.get("repeat") or {}
+        if not isinstance(config, dict) or not bool(config.get("enabled", True)):
+            return
+        try:
+            sent = await self.context.send_message(umo, MessageChain().message(text))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - repeating is best-effort
+            logger.warning(f"[smart_fish] repeat send failed for {umo}: {exc}")
+            return
+        if not sent:
+            logger.warning(f"[smart_fish] repeat message was not sent for {umo}")
+            return
+        # Keep the bot aware of its own repeat in the in-memory context; the
+        # core also persists outgoing group messages as BOT history.
+        state = self._state(umo)
+        state["recent"].append(f"[机器人] {self_id}: {text[:200]}")
+        logger.info(f"[smart_fish] repeated group message umo={umo} text={text[:60]!r}")
 
     def _is_blocked(self, event: AstrMessageEvent) -> bool:
         """Return whether the blocklist suppresses this event's reply.
@@ -833,6 +1507,122 @@ class SmartReplyPlugin(Star):
             logger.warning(f"[smart_fish] video read failed: {exc}")
             return []
 
+    def _history_write_enabled(self) -> bool:
+        """Return whether captions should be written to persisted history."""
+        config = self.config.get("image_to_text") or {}
+        return bool(config.get("write_group_history", True))
+
+    @staticmethod
+    def _trim_history_text(text: str, limit: int) -> str:
+        """Collapse whitespace and truncate a persisted caption."""
+        compact = " ".join(str(text or "").split())
+        if len(compact) <= limit:
+            return compact
+        return compact[: limit - 1] + "…"
+
+    def _history_description(self, entry: dict[str, Any], captions: list[str]) -> str:
+        """Build the stored description for one image or video placeholder."""
+        indices = entry.get("caption_indices") or []
+        is_video = entry.get("kind") == "video"
+        per_limit = 60 if is_video else 120
+        pieces: list[str] = []
+        for index in indices:
+            if not isinstance(index, int) or not 0 <= index < len(captions):
+                continue
+            text = self._trim_history_text(captions[index], per_limit)
+            if text:
+                pieces.append(text)
+        if not pieces:
+            return ""
+        description = "；".join(pieces) if is_video else pieces[0]
+        return self._trim_history_text(description, 160)
+
+    async def _get_history_record(
+        self,
+        manager: Any,
+        history_id: int,
+        platform_id: str,
+        umo: str,
+    ) -> Any:
+        """Fetch one persisted group history row by ID."""
+        db = getattr(manager, "db", None)
+        getter = getattr(db, "get_platform_message_history_by_id", None)
+        if callable(getter):
+            return await getter(history_id)
+        records = await manager.get(
+            platform_id=platform_id,
+            user_id=umo,
+            page_size=50,
+        )
+        for record in records:
+            if getattr(record, "id", None) == history_id:
+                return record
+        return None
+
+    async def _write_persisted_group_history(
+        self,
+        pending: dict[str, Any],
+        captions: list[str],
+    ) -> None:
+        """Backfill OCR captions into persisted group message history rows."""
+        items = list(pending.get("history") or [])
+        pending["history"] = []
+        if not items:
+            return
+        if not self._history_write_enabled():
+            return
+        manager = getattr(self.context, "message_history_manager", None)
+        if manager is None:
+            return
+        for item in items:
+            history_id = item.get("history_id")
+            if not isinstance(history_id, int) or isinstance(history_id, bool):
+                continue
+            try:
+                record = await self._get_history_record(
+                    manager,
+                    history_id,
+                    str(item.get("platform_id") or ""),
+                    str(item.get("umo") or ""),
+                )
+                if record is None:
+                    continue
+                content = getattr(record, "content", None)
+                if not isinstance(content, dict):
+                    continue
+                content = copy.deepcopy(content)
+                parts = content.get("message")
+                if not isinstance(parts, list):
+                    continue
+                changed = False
+                for entry in item.get("entries") or []:
+                    part_index = entry.get("part_index")
+                    if not isinstance(part_index, int) or not 0 <= part_index < len(
+                        parts
+                    ):
+                        continue
+                    part = parts[part_index]
+                    if (
+                        not isinstance(part, dict)
+                        or str(part.get("type", "")).lower() != "plain"
+                    ):
+                        continue
+                    placeholder = str(entry.get("placeholder") or "")
+                    if placeholder and str(part.get("text", "")) != placeholder:
+                        continue
+                    description = self._history_description(entry, captions)
+                    if not description:
+                        continue
+                    label = "视频" if entry.get("kind") == "video" else "图片"
+                    part["text"] = f"[{label}: {description}]"
+                    changed = True
+                if changed:
+                    await manager.update(history_id, content=content)
+            except Exception as exc:  # noqa: BLE001 - history backfill is best-effort
+                logger.debug(
+                    f"[smart_fish] persisted history description update failed: {exc}"
+                )
+
     async def _handle_message(self, event: AstrMessageEvent, messages: list):
         """Judge, debounce and forward a user message to the LLM pipeline.
 
@@ -857,14 +1647,33 @@ class SmartReplyPlugin(Star):
         image_urls: list[str] = []
         parts: list[str] = []
         has_video = False
+        card_texts: list[str] = []
+        forward_texts: list[str] = []
+        forward_index = 0
+        forward_config = self._forward_config()
+        media_entries: list[dict[str, Any]] = []
+        part_index = 0
         for comp in messages:
             if isinstance(comp, Plain):
+                if str(comp.text):
+                    part_index += 1
                 parts.append(comp.text)
             elif isinstance(comp, Image):
+                slot_index = part_index
+                part_index += 1
                 parts.append("[图片]")
                 try:
                     path = await comp.convert_to_file_path()
+                    caption_index = len(image_urls)
                     image_urls.append(path)
+                    media_entries.append(
+                        {
+                            "part_index": slot_index,
+                            "kind": "image",
+                            "placeholder": "[Image]",
+                            "caption_indices": [caption_index],
+                        }
+                    )
                     if comp.url:
                         self._image_url_by_path[path] = str(comp.url)
                 except Exception as exc:  # noqa: BLE001 - skip unreachable images
@@ -873,6 +1682,9 @@ class SmartReplyPlugin(Star):
                 isinstance(comp, File)
                 and self._is_video_file_name(getattr(comp, "name", ""))
             ):
+                slot_index = part_index
+                part_index += 1
+                placeholder = "[Video]" if isinstance(comp, Video) else "[File]"
                 has_video = True
                 parts.append("[视频]")
                 try:
@@ -885,19 +1697,82 @@ class SmartReplyPlugin(Star):
                     logger.warning(f"[smart_fish] video download failed: {exc}")
                     video_path = ""
                 if video_path:
-                    image_urls.extend(await self._extract_video_frames(video_path))
+                    frame_start = len(image_urls)
+                    frames = await self._extract_video_frames(video_path)
+                    if frames:
+                        image_urls.extend(frames)
+                        media_entries.append(
+                            {
+                                "part_index": slot_index,
+                                "kind": "video",
+                                "placeholder": placeholder,
+                                "caption_indices": list(
+                                    range(frame_start, frame_start + len(frames))
+                                ),
+                            }
+                        )
             elif isinstance(comp, File):
+                part_index += 1
                 file_name = str(getattr(comp, "name", "") or "")
                 parts.append(f"[文件:{file_name}]" if file_name else "[文件]")
             elif isinstance(comp, At):
+                part_index += 1
                 parts.append(f"@{comp.name or comp.qq}")
             elif isinstance(comp, Reply):
+                part_index += 1
                 parts.append("[引用]")
-        if not text and not image_urls and not has_video:
+            elif isinstance(comp, Json):
+                part_index += 1
+                card_text = self._format_json_card(getattr(comp, "data", None))
+                parts.append(card_text or "[卡片]")
+                if card_text:
+                    card_texts.append(card_text)
+            elif isinstance(comp, Forward):
+                part_index += 1
+                if not forward_config["enabled"]:
+                    forward_text = "合并转发消息（未展开）"
+                    parts.append(forward_text)
+                    forward_texts.append(forward_text)
+                    continue
+                forward_id = self._raw_forward_id(event, comp, forward_index)
+                forward_index += 1
+                forward_text = ""
+                if forward_id:
+                    payload = await self._fetch_forward_payload(event, forward_id)
+                    if payload is not None:
+                        forward_urls: list[str] = []
+                        body = await self._render_forward_payload(
+                            event, payload, forward_urls, 0, forward_config
+                        )
+                        if body:
+                            forward_text = f"合并转发消息：\n{body}"
+                        for url in forward_urls:
+                            downloaded = await self._download_forward_image(
+                                url, forward_config["max_image_bytes"]
+                            )
+                            if downloaded:
+                                image_urls.append(downloaded)
+                if not forward_text:
+                    forward_text = "合并转发消息（内容读取失败）"
+                parts.append(forward_text)
+                forward_texts.append(forward_text)
+            elif isinstance(comp, Node | Nodes):
+                part_index += 1
+                forward_text = (
+                    self._format_forward_components(comp, forward_config)
+                    if forward_config["enabled"]
+                    else "合并转发消息（未展开）"
+                )
+                parts.append(forward_text)
+                forward_texts.append(forward_text)
+            else:
+                part_index += 1
+        preview = "".join(parts).strip()
+        if not preview and not image_urls and not has_video:
             return
 
         state = self._state(umo)
-        content = "".join(parts).strip() or "[非文本消息]"
+        content = preview or "[非文本消息]"
         state["recent"].append(f"{event.get_sender_name()}({sender}): {content}")
         # Platform history also covers proactive messages sent by other plugins,
         # which never reach this handler. The in-memory window is the fallback
@@ -958,15 +1833,44 @@ class SmartReplyPlugin(Star):
 
         pending = state["pending"].setdefault(
             sender,
-            {"seq": 0, "texts": [], "images": [], "carried": [], "task": None},
+            {
+                "seq": 0,
+                "texts": [],
+                "images": [],
+                "carried": [],
+                "history": [],
+                "task": None,
+            },
         )
         pending["seq"] += 1
         sequence = pending["seq"]
         if text:
             pending["texts"].append(text)
+        for extra_text in (*card_texts, *forward_texts):
+            if extra_text and extra_text not in text:
+                pending["texts"].append(extra_text)
         if has_video:
             pending["texts"].append("[视频]")
+        image_base = len(pending["images"])
         pending["images"].extend(image_urls)
+        history_id = event.get_extra("_current_platform_message_history_id")
+        if media_entries and isinstance(history_id, int):
+            pending.setdefault("history", []).append(
+                {
+                    "history_id": history_id,
+                    "platform_id": event.get_platform_id(),
+                    "umo": umo,
+                    "entries": [
+                        {
+                            **entry,
+                            "caption_indices": [
+                                image_base + index for index in entry["caption_indices"]
+                            ],
+                        }
+                        for entry in media_entries
+                    ],
+                }
+            )
 
         # A newer message supersedes a judgement that is still running for this
         # sender. Its text stays buffered so the next answer merges both.
@@ -1035,6 +1939,8 @@ class SmartReplyPlugin(Star):
         if reply_images and ocr_enabled:
             captions = await self._image_to_text(event, reply_images)
         ocr_text = "\n".join(caption for caption in captions if caption).strip()
+        if captions:
+            await self._write_persisted_group_history(pending, captions)
         # Store the converted description in the in-memory window so later
         # judgements and proactive topics see image content, like group history.
         # Captions are paired with placeholders by position, so a failed image
@@ -1120,6 +2026,7 @@ class SmartReplyPlugin(Star):
                         pending["texts"].clear()
                         pending["images"].clear()
                         pending["carried"].clear()
+                        pending["history"].clear()
                     return
             else:
                 directed_reasons.append(f"image_wake:{hit}")
@@ -1183,6 +2090,7 @@ class SmartReplyPlugin(Star):
                     pending["texts"].clear()
                     pending["images"].clear()
                     pending["carried"].clear()
+                    pending["history"].clear()
                 return
 
         if pending["seq"] != sequence:
@@ -1251,6 +2159,7 @@ class SmartReplyPlugin(Star):
             pending["texts"].clear()
             pending["images"].clear()
             pending["carried"].clear()
+            pending["history"].clear()
             if merged_ocr and publish_ocr:
                 # Publish the converted description in the event text so plugins
                 # that read ``message_str`` (memory recall, meme selection, notice
@@ -1552,7 +2461,7 @@ class SmartReplyPlugin(Star):
                             response_text = await response.text()
                             if response.status != 200:
                                 error = f"HTTP {response.status}"
-                    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    except (aiohttp.ClientError, TimeoutError) as exc:
                         error = str(exc)
                     if not error:
                         try:
@@ -1852,13 +2761,13 @@ class SmartReplyPlugin(Star):
         except ImportError:
             return "查询失败：当前 AstrBot 版本不提供调用统计数据。"
 
-        local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+        local_tz = datetime.now().astimezone().tzinfo or UTC
         now_local = datetime.now(local_tz)
         range_start_local = (now_local - timedelta(days=days)).replace(
             minute=0, second=0, microsecond=0
         )
         today_start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
-        query_start_utc = range_start_local.astimezone(timezone.utc)
+        query_start_utc = range_start_local.astimezone(UTC)
 
         try:
             async with self.context.get_db().get_db() as session:
@@ -1898,7 +2807,7 @@ class SmartReplyPlugin(Star):
             created_at = record.created_at
             # Stored timestamps are naive UTC, like the core dashboard reads them.
             if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=timezone.utc)
+                created_at = created_at.replace(tzinfo=UTC)
             created_local = created_at.astimezone(local_tz)
             if created_local < range_start_local:
                 continue
@@ -2100,7 +3009,7 @@ class SmartReplyPlugin(Star):
                             f"[smart_fish] usage API error {response.status}: "
                             f"{str(body)[:200]}"
                         )
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             logger.warning(f"[smart_fish] tokenrhythm query failed: {exc}")
         return wallet, usage
 

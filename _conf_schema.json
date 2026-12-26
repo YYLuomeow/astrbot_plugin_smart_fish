@@ -14,13 +14,13 @@
   "blocklist": {
     "description": "回复黑名单",
     "type": "list",
-    "hint": "命中后完全静默：不回复、不唤醒、不主动聊天，并阻止其他插件与核心默认回复。写法：group:123456（或直接 123456）屏蔽整个群；qq:789 屏蔽该用户（群聊和私聊）；123456:789 只屏蔽该群里的这个人",
+    "hint": "名单中的会话完全静默：不回复、不唤醒、不主动聊天，并阻止其他插件与核心默认回复。写法：group:123456（或直接 123456）屏蔽整个群；qq:789 屏蔽该用户（群聊和私聊）；123456:789 只屏蔽该群里的这个人",
     "default": []
   },
   "judge": {
     "description": "消息判断",
     "type": "object",
-    "hint": "启用插件建议关闭【配置文件>扩展功能>主动回复】功能",
+    "hint": "启用该项请关闭【配置文件>扩展功能>主动回复】功能",
     "obvious_hint": true,
     "items": {
       "enabled": {
@@ -242,6 +242,12 @@
         "default": "",
         "_special": "select_provider"
       },
+      "write_group_history": {
+        "description": "把图片描述写入持久化群聊记录",
+        "type": "bool",
+        "hint": "开启后，图转文/视频抽帧描述会回写到系统「持久化群聊消息记录」，机器人查询历史时会看到 [图片: 描述] / [视频: 描述]，也支持按描述关键词搜索；仅影响之后的新消息，描述会截断保存。需要先在系统设置中开启持久化群聊消息记录",
+        "default": true
+      },
       "prompt": {
         "description": "图转文提示词",
         "type": "text",
@@ -346,6 +352,85 @@
       }
     }
   },
+  "forward": {
+    "description": "合并消息设置",
+    "type": "object",
+    "hint": "收到合并转发消息时展开成文字和图片交给模型；内容过多时会自动截断",
+    "items": {
+      "enabled": {
+        "description": "启用合并转发展开",
+        "type": "bool",
+        "hint": "关闭后机器人只知道收到一条合并转发，看不到里面的聊天内容",
+        "default": true
+      },
+      "max_nodes": {
+        "description": "最多读取几条聊天记录",
+        "type": "int",
+        "hint": "合并转发里最多读取几条消息，默认 30 条",
+        "default": 30,
+        "slider": {
+          "min": 1,
+          "max": 100,
+          "step": 1
+        }
+      },
+      "max_depth": {
+        "description": "嵌套转发最多展开几层",
+        "type": "int",
+        "hint": "转发里又套转发时最多展开几层；默认 2 层，设为 0 不展开里面的转发",
+        "default": 2,
+        "slider": {
+          "min": 0,
+          "max": 5,
+          "step": 1
+        }
+      },
+      "max_chars": {
+        "description": "整条转发最多保留多少字",
+        "type": "int",
+        "hint": "所有聊天记录加起来的字数上限，超出会省略，默认 1500 字",
+        "default": 1500,
+        "slider": {
+          "min": 100,
+          "max": 10000,
+          "step": 100
+        }
+      },
+      "node_max_chars": {
+        "description": "每条聊天记录最多保留多少字",
+        "type": "int",
+        "hint": "单条转发消息的正文最多保留多少字（不含昵称），超出会截断，默认 300 字",
+        "default": 300,
+        "slider": {
+          "min": 50,
+          "max": 2000,
+          "step": 50
+        }
+      },
+      "max_images": {
+        "description": "最多读取几张转发图片",
+        "type": "int",
+        "hint": "合并转发里的图片最多下载几张交给识图，默认 6 张；设为 0 不读取图片",
+        "default": 6,
+        "slider": {
+          "min": 0,
+          "max": 20,
+          "step": 1
+        }
+      },
+      "max_image_mb": {
+        "description": "单张图片最大多少 MB",
+        "type": "int",
+        "hint": "转发里的图片超过该大小会跳过，默认 5MB",
+        "default": 5,
+        "slider": {
+          "min": 1,
+          "max": 100,
+          "step": 1
+        }
+      }
+    }
+  },
   "master": {
     "description": "主人设置",
     "type": "object",
@@ -394,6 +479,95 @@
         "description": "被戳后结合上下文回复",
         "type": "bool",
         "default": true
+      }
+    }
+  },
+  "repeat": {
+    "description": "复读设置",
+    "type": "object",
+    "hint": "仅群聊生效：连续相同消息达到条数后开始判断是否复读，触发后随机延迟发送并记录到上下文",
+    "items": {
+      "enabled": {
+        "description": "启用自动复读",
+        "type": "bool",
+        "default": true
+      },
+      "threshold": {
+        "description": "开始判定复读的相同消息条数",
+        "type": "int",
+        "hint": "连续相同消息达到该条数时判定为开始复读",
+        "default": 2,
+        "slider": {
+          "min": 2,
+          "max": 20,
+          "step": 1
+        }
+      },
+      "base_probability": {
+        "description": "基础复读概率",
+        "type": "float",
+        "hint": "首次判断的复读概率，例如 0.2 表示 20%",
+        "default": 0.2,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.05
+        }
+      },
+      "probability_growth_min": {
+        "description": "概率增长最小值",
+        "type": "float",
+        "hint": "每次未触发后，下次概率增加的最小值",
+        "default": 0.1,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.01
+        }
+      },
+      "probability_growth_max": {
+        "description": "概率增长最大值",
+        "type": "float",
+        "hint": "与最小值相同为固定增长，不同则每次在最小和最大值的区间内随机",
+        "default": 0.1,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.01
+        }
+      },
+      "min_delay_seconds": {
+        "description": "复读最小延迟（秒）",
+        "type": "float",
+        "hint": "触发后随机等待的最短时间发送复读消息",
+        "default": 1.5,
+        "slider": {
+          "min": 0,
+          "max": 60,
+          "step": 0.5
+        }
+      },
+      "max_delay_seconds": {
+        "description": "复读最大延迟（秒）",
+        "type": "float",
+        "hint": "触发后随机等待的最长时间发送复读消息",
+        "default": 5.0,
+        "slider": {
+          "min": 0,
+          "max": 120,
+          "step": 0.5
+        }
+      },
+      "cooldown_seconds": {
+        "description": "复读冷却时间（秒）",
+        "type": "int",
+        "hint": "触发后多久内不再触发，0 表示不冷却",
+        "default": 60,
+        "slider": {
+          "min": 0,
+          "max": 3600,
+          "step": 10
+        }
       }
     }
   },
